@@ -1,9 +1,12 @@
 use crate::error::error::AppError;
 use crate::model::{book::Book, book_chapter::BookChapter};
+use crate::service::json_document_service::JsonDocumentService;
+use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::hash::md5_hex;
 use encoding_rs::GB18030;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +17,29 @@ pub const LOCAL_TXT_ORIGIN_NAME: &str = "本地 TXT";
 pub const MAX_TXT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const LOCAL_BOOK_DIR: &str = "local_books";
 const LOCAL_TXT_HASH_LEN: usize = 32;
+const TXT_TOC_RULE_NAMESPACE: &str = "settings";
+const TXT_TOC_RULE_NAME: &str = "txt_toc_rules.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TxtTocRule {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub example: String,
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    #[serde(default)]
+    pub order: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +107,12 @@ pub struct TxtChapterRange {
     pub is_volume: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuiltTxtToc {
+    pub chapter_count: usize,
+    pub latest_chapter_title: Option<String>,
+}
+
 pub fn parse_txt_chapters(book_url: &str, text: &str) -> Vec<ParsedTxtChapter> {
     parse_txt_chapter_ranges(book_url, text)
         .into_iter()
@@ -101,30 +133,49 @@ pub fn parse_txt_chapters(book_url: &str, text: &str) -> Vec<ParsedTxtChapter> {
 /// 导入路径用它: 旧实现顺手为每章 `to_string()` 一份正文却从不用(索引只存区间),
 /// 一本几十 MB 的 TXT 等于白白多复制一整本书。
 pub fn parse_txt_chapter_ranges(book_url: &str, text: &str) -> Vec<TxtChapterRange> {
+    parse_txt_chapter_ranges_with_rules(book_url, text, &[])
+}
+
+pub fn parse_txt_chapter_ranges_with_rules(
+    book_url: &str,
+    text: &str,
+    rules: &[TxtTocRule],
+) -> Vec<TxtChapterRange> {
+    let mut custom_rules = rules
+        .iter()
+        .filter(|rule| rule.enable && !rule.rule.trim().is_empty())
+        .collect::<Vec<_>>();
+    custom_rules.sort_by_key(|rule| rule.order);
+    for rule in custom_rules {
+        if let Some(chapters) = parse_with_custom_toc_rule(book_url, text, rule) {
+            return chapters;
+        }
+    }
     let Some(heading_re) = chapter_heading_regex() else {
         return fallback_range(book_url, text);
     };
-
     let mut headings: Vec<(usize, usize, String)> = Vec::new();
     let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        let raw_line = line.trim_end_matches(['\r', '\n']);
+    while offset < text.len() {
+        let remaining = &text[offset..];
+        let line_len = remaining
+            .find(['\r', '\n'])
+            .unwrap_or(remaining.len());
+        let raw_line = &remaining[..line_len];
         let title = raw_line.trim();
         let content_len = raw_line.len();
         if is_chapter_heading(title, &heading_re) || is_bracketed_heading(title, &heading_re) {
             let leading_ws = raw_line.len().saturating_sub(raw_line.trim_start().len());
             headings.push((offset + leading_ws, offset + content_len, title.to_string()));
         }
-        offset += line.len();
-    }
-
-    if offset < text.len() {
-        let raw_line = &text[offset..];
-        let title = raw_line.trim();
-        if is_chapter_heading(title, &heading_re) || is_bracketed_heading(title, &heading_re) {
-            let leading_ws = raw_line.len().saturating_sub(raw_line.trim_start().len());
-            headings.push((offset + leading_ws, text.len(), title.to_string()));
-        }
+        let line_break_len = if remaining[line_len..].starts_with("\r\n") {
+            2
+        } else if line_len < remaining.len() {
+            1
+        } else {
+            0
+        };
+        offset += line_len + line_break_len;
     }
 
     if headings.is_empty() {
@@ -231,6 +282,7 @@ pub fn validate_txt_upload(file_name: &str, byte_len: usize) -> Result<(), AppEr
 #[derive(Clone)]
 pub struct LocalTxtBookService {
     storage_dir: PathBuf,
+    document_service: Option<Arc<JsonDocumentService>>,
     /// 已解析的章节目录缓存。
     ///
     /// 本地 TXT 每翻一章都要按章号查区间，而 `chapters.json` 是一份可能上千章的
@@ -247,6 +299,18 @@ impl LocalTxtBookService {
     pub fn new(storage_dir: impl AsRef<Path>) -> Self {
         Self {
             storage_dir: storage_dir.as_ref().to_path_buf(),
+            document_service: None,
+            indexes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_document_service(
+        storage_dir: impl AsRef<Path>,
+        document_service: Arc<JsonDocumentService>,
+    ) -> Self {
+        Self {
+            storage_dir: storage_dir.as_ref().to_path_buf(),
+            document_service: Some(document_service),
             indexes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -257,6 +321,19 @@ impl LocalTxtBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
+        self.import_txt_book_with_identity(user_ns, file_name, None, bytes)
+            .await
+    }
+
+    /// 从文件夹批量导入时，用文件相对路径参与标识，避免不同子目录下的
+    /// 同名同内容文件合并成同一本书。
+    pub async fn import_txt_book_with_identity(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        identity: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<Book, AppError> {
         validate_txt_upload(file_name, bytes.len())?;
         let safe_file_name = sanitize_txt_file_name(file_name);
         let text = decode_txt_bytes(bytes);
@@ -264,18 +341,37 @@ impl LocalTxtBookService {
             return Err(AppError::BadRequest("TXT 文件内容不能为空".to_string()));
         }
 
-        let hash = md5_hex(&format!(
-            "{}:{}:{}",
-            user_ns,
-            safe_file_name,
-            md5_hex(&text)
-        ));
+        let content_hash = md5_hex(&text);
+        let hash = match identity {
+            Some(identity) => md5_hex(&format!(
+                "{}:{}:{}:{}",
+                user_ns, identity, safe_file_name, content_hash
+            )),
+            None => md5_hex(&format!("{}:{}:{}", user_ns, safe_file_name, content_hash)),
+        };
         let book_url = format!("{}:{}", LOCAL_TXT_ORIGIN, hash);
         // 同一本书重新导入会复用同一个 book_url，旧目录缓存必须先作废，否则会按
         // 上一次分章的区间去读新文件（章号可能对不上）。
         self.invalidate_index(user_ns, &book_url).await;
         // 只要区间: 旧实现为每章复制一份正文却从不使用(索引只存 start/end)。
-        let chapters = parse_txt_chapter_ranges(&book_url, &text);
+        let mut rules = if let Some(document_service) = self.document_service.as_ref() {
+            match document_service
+                .read_list::<TxtTocRule>(TXT_TOC_RULE_NAMESPACE, TXT_TOC_RULE_NAME)
+                .await
+            {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::warn!("failed to read local txt toc rules, using defaults: {error}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if rules.is_empty() {
+            rules = default_txt_toc_rules();
+        }
+        let chapters = parse_txt_chapter_ranges_with_rules(&book_url, &text, &rules);
         let book_dir = self.book_dir(user_ns, &book_url)?;
         fs::create_dir_all(&book_dir)
             .await
@@ -361,6 +457,106 @@ impl LocalTxtBookService {
                 ..BookChapter::default()
             })
             .collect())
+    }
+
+    pub async fn rebuild_chapters_with_current_rules(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+    ) -> Result<RebuiltTxtToc, AppError> {
+        let book_dir = self.book_dir(user_ns, book_url)?;
+        let text = match fs::read_to_string(book_dir.join("book.txt")).await {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RebuiltTxtToc {
+                    chapter_count: 0,
+                    latest_chapter_title: None,
+                });
+            }
+            Err(err) => return Err(map_local_txt_read_error(err)),
+        };
+        let old_index = self.read_index(user_ns, book_url).await?;
+        let mut rules = if let Some(document_service) = self.document_service.as_ref() {
+            match document_service
+                .read_list::<TxtTocRule>(TXT_TOC_RULE_NAMESPACE, TXT_TOC_RULE_NAME)
+                .await
+            {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::warn!("failed to read local txt toc rules, using defaults: {error}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if rules.is_empty() {
+            rules = default_txt_toc_rules();
+        }
+        let rebuilt = self
+            .write_rebuilt_index(book_url, &book_dir, &text, &old_index, &rules)
+            .await?;
+        self.invalidate_index(user_ns, book_url).await;
+        Ok(rebuilt)
+    }
+
+    pub async fn rebuild_chapters_with_rules(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        rules: &[TxtTocRule],
+    ) -> Result<RebuiltTxtToc, AppError> {
+        let book_dir = self.book_dir(user_ns, book_url)?;
+        let text = fs::read_to_string(book_dir.join("book.txt"))
+            .await
+            .map_err(map_local_txt_read_error)?;
+        let old_index = self.read_index(user_ns, book_url).await?;
+        let rebuilt = self
+            .write_rebuilt_index(book_url, &book_dir, &text, &old_index, rules)
+            .await?;
+        self.invalidate_index(user_ns, book_url).await;
+        Ok(rebuilt)
+    }
+
+    async fn write_rebuilt_index(
+        &self,
+        book_url: &str,
+        book_dir: &Path,
+        text: &str,
+        old_index: &StoredTxtIndex,
+        rules: &[TxtTocRule],
+    ) -> Result<RebuiltTxtToc, AppError> {
+        let chapters = parse_txt_chapter_ranges_with_rules(book_url, text, rules);
+        let stored = chapters
+            .into_iter()
+            .map(|chapter| StoredTxtChapter {
+                title: chapter.title,
+                url: chapter.url,
+                index: chapter.index,
+                start: chapter.start,
+                end: chapter.end,
+                is_volume: chapter.is_volume,
+            })
+            .collect::<Vec<_>>();
+        let chapter_count = stored.len();
+        let latest_chapter_title = stored.last().map(|chapter| chapter.title.clone());
+        let index = StoredTxtIndex {
+            book_url: old_index.book_url.clone(),
+            name: old_index.name.clone(),
+            file_name: old_index.file_name.clone(),
+            byte_len: text.len(),
+            char_len: text.chars().count(),
+            chapters: stored,
+        };
+        let data =
+            serde_json::to_string_pretty(&index).map_err(|e| AppError::Internal(e.into()))?;
+        fs::write(book_dir.join("chapters.json"), data)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        Ok(RebuiltTxtToc {
+            chapter_count,
+            latest_chapter_title,
+        })
     }
 
     pub async fn get_content(&self, user_ns: &str, chapter_url: &str) -> Result<String, AppError> {
@@ -472,6 +668,185 @@ fn fallback_range(book_url: &str, text: &str) -> Vec<TxtChapterRange> {
         end: text.len(),
         is_volume: false,
     }]
+}
+
+const CUSTOM_TOC_RULE_BACKTRACK_LIMIT: usize = 100_000;
+
+fn normalize_toc_line_endings(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let has_bare_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+    if !has_bare_cr {
+        return Cow::Borrowed(text);
+    }
+
+    let mut normalized = bytes.to_vec();
+    for index in 0..normalized.len() {
+        if normalized[index] == b'\r' && normalized.get(index + 1) != Some(&b'\n') {
+            normalized[index] = b'\n';
+        }
+    }
+    Cow::Owned(
+        String::from_utf8(normalized)
+            .expect("replacing ASCII carriage returns keeps TXT matching text valid UTF-8"),
+    )
+}
+
+/// 手机端规则常使用 look-around，Rust `regex` 不支持这些断言。
+/// 先走无回溯的快速引擎，无法编译时再用带回溯上限的兼容引擎。
+enum TocRuleRegex {
+    Fast(Regex),
+    Compatible(fancy_regex::Regex),
+}
+
+impl TocRuleRegex {
+    fn new(pattern: &str) -> Option<Self> {
+        if let Ok(regex) = regex::RegexBuilder::new(pattern)
+            .multi_line(true)
+            .build()
+        {
+            return Some(Self::Fast(regex));
+        }
+        fancy_regex::RegexBuilder::new(pattern)
+            .multi_line(true)
+            .backtrack_limit(CUSTOM_TOC_RULE_BACKTRACK_LIMIT)
+            .build()
+            .ok()
+            .map(Self::Compatible)
+    }
+
+    fn find_ranges(&self, text: &str) -> Option<Vec<(usize, usize)>> {
+        let normalized_text = normalize_toc_line_endings(text);
+        let text = normalized_text.as_ref();
+        match self {
+            Self::Fast(regex) => Some(
+                regex
+                    .find_iter(text)
+                    .map(|item| (item.start(), item.end()))
+                    .collect(),
+            ),
+            Self::Compatible(regex) => {
+                let mut ranges = Vec::new();
+
+                // 手机端规则常用 `(?<=[　\s])` 判断标题边界。文件首行前面没有字符，
+                // 单独用虚拟换行匹配首行，再把偏移映射回原文。
+                let first_line_end = text.find(['\r', '\n']).unwrap_or(text.len());
+                if first_line_end > 0 {
+                    let mut first_line = String::with_capacity(first_line_end + 1);
+                    first_line.push('\n');
+                    first_line.push_str(&text[..first_line_end]);
+                    for item in regex.find_iter(&first_line) {
+                        let item = item.ok()?;
+                        if item.start() > 0 {
+                            ranges.push((item.start() - 1, item.end() - 1));
+                        }
+                    }
+                }
+
+                for item in regex.find_iter(text) {
+                    let item = item.ok()?;
+                    ranges.push((item.start(), item.end()));
+                }
+                ranges.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    if range.0 >= range.1 {
+                        continue;
+                    }
+                    if let Some(previous) = merged.last_mut() {
+                        if range.0 < previous.1 {
+                            previous.1 = previous.1.max(range.1);
+                            continue;
+                        }
+                    }
+                    merged.push(range);
+                }
+                Some(merged)
+            }
+        }
+    }
+}
+
+fn parse_with_custom_toc_rule(
+    book_url: &str,
+    text: &str,
+    rule: &TxtTocRule,
+) -> Option<Vec<TxtChapterRange>> {
+    let regex = match TocRuleRegex::new(rule.rule.trim()) {
+        Some(regex) => regex,
+        None => {
+            tracing::warn!(rule = %rule.name, "TXT 目录规则无法编译");
+            return None;
+        }
+    };
+    let mut matches = match regex.find_ranges(text) {
+        Some(ranges) => ranges.into_iter(),
+        None => {
+            tracing::warn!(rule = %rule.name, "TXT 目录规则执行失败，可能超过回溯上限");
+            return None;
+        }
+    };
+    let first = matches.next()?;
+    if !is_standalone_match(text, first.0, first.1) {
+        return None;
+    }
+    let mut chapters = Vec::new();
+
+    if text[..first.0].trim().len() > 0 {
+        chapters.push(TxtChapterRange {
+            title: "序章".to_string(),
+            url: build_chapter_url(book_url, 0),
+            index: 0,
+            start: 0,
+            end: trim_chapter_end(text, first.0),
+            is_volume: false,
+        });
+    }
+
+    let mut current = first;
+    loop {
+        let next = matches.next();
+        if next.is_some_and(|item| !is_standalone_match(text, item.0, item.1)) {
+            return None;
+        }
+        let content_start = skip_line_break(text, current.1);
+        let end = next
+            .map(|item| trim_chapter_end(text, item.0).max(content_start))
+            .unwrap_or(text.len());
+        let title = text[current.0..current.1].trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let index = chapters.len() as i32;
+        chapters.push(TxtChapterRange {
+            title,
+            url: build_chapter_url(book_url, index as usize),
+            index,
+            start: content_start,
+            end,
+            is_volume: false,
+        });
+        let Some(next) = next else {
+            break;
+        };
+        current = next;
+    }
+
+    (!chapters.is_empty()).then_some(chapters)
+}
+
+fn is_standalone_match(text: &str, start: usize, end: usize) -> bool {
+    let line_start = text[..start]
+        .rfind(['\r', '\n'])
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let line_end = text[end..]
+        .find(['\r', '\n'])
+        .map(|index| end + index)
+        .unwrap_or(text.len());
+    text[line_start..start].trim().is_empty() && text[end..line_end].trim().is_empty()
 }
 
 fn chapter_heading_regex() -> Option<Regex> {
@@ -608,5 +983,26 @@ fn map_local_txt_read_error(err: std::io::Error) -> AppError {
         AppError::BadRequest("本地 TXT 不存在".to_string())
     } else {
         AppError::Internal(err.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::local_txt_default_rules::default_txt_toc_rules;
+
+    #[test]
+    fn default_txt_toc_rules_compile_in_compatible_engine() {
+        for rule in default_txt_toc_rules() {
+            if rule.rule.trim().is_empty() {
+                continue;
+            }
+            assert!(
+                TocRuleRegex::new(rule.rule.trim()).is_some(),
+                "内置目录规则无法编译: {} => {}",
+                rule.name,
+                rule.rule
+            );
+        }
     }
 }

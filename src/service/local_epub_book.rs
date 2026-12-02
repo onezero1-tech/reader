@@ -38,8 +38,8 @@ const IMAGE_BASE_FILE: &str = "__image-base.css";
 /// 统计修正), 已经重建过一次的书不会再触发, 旧结果会被永久保留。
 /// 1 = 清洗 XHTML 但不保留原书样式; 2 = 保留作用域化 CSS、SVG 封面、修正字数;
 /// 3 = 正文改为按需解压(导入不再逐章生成 HTML); 4 = 不再保留原书 font-family,
-/// 字体交给阅读器设置。
-const CURRENT_EPUB_ENGINE_VERSION: u32 = 5;
+/// 字体交给阅读器设置; 5 = 正则标题/作者; 6 = 保留定义列表 dl/dt/dd(issue #57).
+const CURRENT_EPUB_ENGINE_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,9 +233,27 @@ impl LocalEpubBookService {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<Book, AppError> {
+        self.import_epub_book_with_identity(user_ns, file_name, None, bytes)
+            .await
+    }
+
+    /// 文件夹导入时用相对路径参与标识，避免不同子目录的同名文件互相覆盖。
+    pub async fn import_epub_book_with_identity(
+        &self,
+        user_ns: &str,
+        file_name: &str,
+        identity: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<Book, AppError> {
         validate_epub_upload(file_name, bytes.len())?;
         let safe_file_name = sanitize_epub_file_name(file_name);
-        let hash = md5_bytes_hex(format!("{}:{}:", user_ns, safe_file_name).as_bytes(), bytes);
+        let hash = match identity {
+            Some(identity) => md5_bytes_hex(
+                format!("{}:{}:{}:", user_ns, identity, safe_file_name).as_bytes(),
+                bytes,
+            ),
+            None => md5_bytes_hex(format!("{}:{}:", user_ns, safe_file_name).as_bytes(), bytes),
+        };
         let book_url = format!("{}:{}", LOCAL_EPUB_ORIGIN, hash);
         let book_dir = self.book_dir(user_ns, &book_url)?;
 
@@ -2230,7 +2248,10 @@ fn is_allowed_html_tag(tag: &str) -> bool {
             | "br"
             | "caption"
             | "code"
+            | "dd"
             | "div"
+            | "dl"
+            | "dt"
             | "em"
             | "figcaption"
             | "figure"

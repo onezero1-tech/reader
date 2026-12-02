@@ -1,6 +1,6 @@
 [package]
 name = "reader-rust"
-version = "1.6.8"
+version = "1.6.9"
 edition = "2021"
 
 # The desktop app is a workspace member so it shares this target/ directory, but
@@ -48,6 +48,7 @@ serde_with = "3"
 scraper = "0.20"
 jsonpath_lib = "0.3"
 regex = "1"
+fancy-regex = "0.20.2"
 rquickjs = { version = "0.7", features = ["futures"] }
 tower-http = { version = "0.5", features = ["trace", "cors", "request-id", "fs"] }
 http = "1"

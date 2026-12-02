@@ -4,20 +4,24 @@ import { useBookshelfStore } from './bookshelf'
 import {
   getBookshelfWithCacheInfo,
   getBookGroups,
+  deleteBooksWithProgress,
+  saveBookGroup,
   saveBookGroupOrder,
   saveBooks,
+  setBooksGroupMask,
 } from '../api/bookshelf'
 
 vi.mock('../api/bookshelf', () => ({
   getBookshelfWithCacheInfo: vi.fn(),
   getBookGroups: vi.fn(),
   deleteBook: vi.fn(),
-  deleteBooks: vi.fn(),
+  deleteBooksWithProgress: vi.fn(),
   saveBookGroupId: vi.fn(),
   saveBookGroup: vi.fn(),
   saveBookGroupOrder: vi.fn(),
   deleteBookGroup: vi.fn(),
   saveBooks: vi.fn(),
+  setBooksGroupMask: vi.fn(),
 }))
 
 vi.mock('../utils/recentBooks', () => ({
@@ -31,7 +35,14 @@ describe('bookshelf search state', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([])
+    vi.mocked(deleteBooksWithProgress).mockResolvedValue({
+      deleted: 0,
+      removedUrls: [],
+      cacheCleanupFailed: 0,
+      fileCleanupFailed: 0,
+    })
     vi.mocked(saveBooks).mockResolvedValue([] as never)
+    vi.mocked(setBooksGroupMask).mockResolvedValue({ updated: 0, changed: false, groupMask: 0 })
   })
 
   it('starts searches in all-sources scope by default', () => {
@@ -100,7 +111,7 @@ describe('setBooksGroupMask (勾选式分组编辑器落盘)', () => {
         group: 2,
       },
     ] as never)
-    vi.mocked(saveBooks).mockResolvedValue([] as never)
+    vi.mocked(setBooksGroupMask).mockResolvedValue({ updated: 1, changed: true, groupMask: 5 })
   })
 
   it('把目标书的位域整体替换为掩码(勾选=加入, 取消勾选=移出)', async () => {
@@ -110,10 +121,7 @@ describe('setBooksGroupMask (勾选式分组编辑器落盘)', () => {
     // 书A 从分组 1 移到分组 1|4(同时属于两个分组), 书B 不动。
     await store.setBooksGroupMask(['book:a'], 1 | 4)
 
-    expect(saveBooks).toHaveBeenCalled()
-    const saved = lastSavedBooks()
-    expect(saved.find((b) => b.bookUrl === 'book:a')?.group).toBe(5)
-    expect(saved.find((b) => b.bookUrl === 'book:b')?.group).toBe(2)
+    expect(setBooksGroupMask).toHaveBeenCalledWith(['book:a'], 5)
     // 内存同步更新, 不等全量刷新
     expect(store.books.find((b) => b.bookUrl === 'book:a')?.group).toBe(5)
   })
@@ -124,14 +132,14 @@ describe('setBooksGroupMask (勾选式分组编辑器落盘)', () => {
 
     await store.setBooksGroupMask(['book:a'], 0)
 
-    const saved = lastSavedBooks()
-    expect(saved.find((b) => b.bookUrl === 'book:a')?.group).toBe(0)
+    expect(setBooksGroupMask).toHaveBeenCalledWith(['book:a'], 0)
+    expect(store.books.find((b) => b.bookUrl === 'book:a')?.group).toBe(0)
   })
 
   it('落盘失败时回滚内存, 不留脏快照', async () => {
     const store = useBookshelfStore()
     await store.fetchBooks()
-    vi.mocked(saveBooks).mockRejectedValueOnce(new Error('boom'))
+    vi.mocked(setBooksGroupMask).mockRejectedValueOnce(new Error('boom'))
 
     await expect(store.setBooksGroupMask(['book:a'], 8)).rejects.toThrow('boom')
     // 回滚: 内存里书 A 仍在分组 1
@@ -208,6 +216,21 @@ describe('displayGroups (书架分组标签)', () => {
     await store.fetchGroups()
 
     expect(store.displayGroups.map((g) => g.groupName)).toEqual(['全部', '玄幻', '都市', '仙侠', '未分组'])
+  })
+})
+
+describe('saveGroup (创建分组后的刷新失败)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(getBookGroups).mockResolvedValue([])
+    vi.mocked(saveBookGroup).mockResolvedValue('success')
+  })
+
+  it('创建成功后刷新失败不显示成功', async () => {
+    const store = useBookshelfStore()
+    vi.mocked(getBookGroups).mockRejectedValueOnce(new Error('refresh failed'))
+
+    await expect(store.saveGroup('新分组')).rejects.toThrow('refresh failed')
   })
 })
 
@@ -346,6 +369,134 @@ describe('setCachedChapterCounts', () => {
 
     expect(store.books.find((book) => book.bookUrl === 'book:a')?.cachedChapterCount).toBe(0)
     expect(store.books.find((book) => book.bookUrl === 'book:b')?.cachedChapterCount).toBe(5)
+  })
+})
+
+describe('bulkDelete (批量删除进度)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(deleteBooksWithProgress).mockReset()
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      { name: '书A', author: '作者', origin: 'o', bookUrl: 'book:a' },
+      { name: '书B', author: '作者', origin: 'o', bookUrl: 'book:b' },
+      { name: '书C', author: '作者', origin: 'o', bookUrl: 'book:c' },
+    ] as never)
+  })
+
+  it('记录落盘后立即从视图移除, 同时转发清理进度', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+    store.toggleSelection('book:b')
+    const progress: Array<{ stage: string; current: number; total: number; removedUrls: string[] }> = []
+
+    vi.mocked(deleteBooksWithProgress).mockImplementationOnce(async (_books, onProgress) => {
+      onProgress?.({ stage: 'deleting', current: 0, total: 2, failed: 0, removedUrls: [] })
+      onProgress?.({ stage: 'removed', current: 2, total: 2, failed: 0, removedUrls: ['book:a', 'book:b'] })
+      expect(store.books.map((book) => book.bookUrl)).toEqual(['book:c'])
+      onProgress?.({ stage: 'cleanup', current: 1, total: 2, failed: 0, removedUrls: [] })
+      onProgress?.({ stage: 'cleanup', current: 2, total: 2, failed: 0, removedUrls: [] })
+      onProgress?.({ stage: 'files', current: 0, total: 2, failed: 0, removedUrls: [] })
+      onProgress?.({ stage: 'done', current: 2, total: 2, failed: 0, removedUrls: [] })
+      return { deleted: 2, removedUrls: ['book:a', 'book:b'], cacheCleanupFailed: 0, fileCleanupFailed: 0 }
+    })
+
+    await store.bulkDelete((item) => progress.push(item))
+
+    expect(progress.map((item) => item.stage)).toEqual(['deleting', 'removed', 'cleanup', 'cleanup', 'files', 'done'])
+    expect(progress[1].removedUrls).toEqual(['book:a', 'book:b'])
+    expect(store.books.map((book) => book.bookUrl)).toEqual(['book:c'])
+    expect(store.selectedBookUrls.size).toBe(0)
+  })
+
+  it('清理失败时仍按真实删除集移除视图并返回部分成功', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+
+    vi.mocked(deleteBooksWithProgress).mockImplementationOnce(async (_books, onProgress) => {
+      onProgress?.({ stage: 'removed', current: 1, total: 1, failed: 0, removedUrls: ['book:a'] })
+      onProgress?.({ stage: 'cleanup', current: 1, total: 1, failed: 0, removedUrls: [] })
+      expect(store.books.map((book) => book.bookUrl)).toEqual(['book:b', 'book:c'])
+      return { deleted: 1, removedUrls: ['book:a'], cacheCleanupFailed: 0, fileCleanupFailed: 1 }
+    })
+
+    await expect(store.bulkDelete()).resolves.toMatchObject({
+      deleted: 1,
+      fileCleanupFailed: 1,
+    })
+    expect(store.books.map((book) => book.bookUrl)).toEqual(['book:b', 'book:c'])
+    expect(store.selectedBookUrls.size).toBe(0)
+  })
+
+  it('清理事件带失败数时返回可提示的部分成功状态', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+
+    vi.mocked(deleteBooksWithProgress).mockImplementationOnce(async (_books, onProgress) => {
+      onProgress?.({ stage: 'removed', current: 1, total: 1, failed: 0, removedUrls: ['book:a'] })
+      onProgress?.({ stage: 'cleanup', current: 1, total: 1, failed: 1, removedUrls: [] })
+      onProgress?.({ stage: 'done', current: 1, total: 1, failed: 1, removedUrls: [] })
+      return { deleted: 1, removedUrls: ['book:a'], cacheCleanupFailed: 1, fileCleanupFailed: 0 }
+    })
+
+    await expect(store.bulkDelete()).resolves.toEqual({
+      deleted: 1,
+      removedUrls: ['book:a'],
+      cacheCleanupFailed: 1,
+      fileCleanupFailed: 0,
+    })
+  })
+
+  it('只从视图中移除后端真实删除的书, 不全量清空选中集', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+    store.toggleSelection('book:b')
+
+    vi.mocked(deleteBooksWithProgress).mockResolvedValueOnce({
+      deleted: 1,
+      removedUrls: ['book:a'],
+      cacheCleanupFailed: 0,
+      fileCleanupFailed: 0,
+    })
+
+    await expect(store.bulkDelete()).resolves.toMatchObject({ deleted: 1 })
+    expect(store.books.map((book) => book.bookUrl)).toEqual(['book:b', 'book:c'])
+    expect([...store.selectedBookUrls]).toEqual(['book:b'])
+  })
+
+  it('后端零删除时清空失效选择集并提示由调用方处理', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+
+    vi.mocked(deleteBooksWithProgress).mockResolvedValueOnce({
+      deleted: 0,
+      removedUrls: [],
+      cacheCleanupFailed: 0,
+      fileCleanupFailed: 0,
+    })
+
+    await expect(store.bulkDelete()).resolves.toMatchObject({ deleted: 0 })
+    expect(store.books).toHaveLength(3)
+    expect(store.selectedBookUrls.size).toBe(0)
+  })
+
+  it('已收到真实删除集后返回错误时仍完成视图清理', async () => {
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    store.toggleSelection('book:a')
+
+    vi.mocked(deleteBooksWithProgress).mockImplementationOnce(async (_books, onProgress) => {
+      onProgress?.({ stage: 'removed', current: 1, total: 1, failed: 0, removedUrls: ['book:a'] })
+      throw new Error('finalize failed')
+    })
+
+    await expect(store.bulkDelete()).rejects.toThrow('finalize failed')
+    expect(store.books.map((book) => book.bookUrl)).toEqual(['book:b', 'book:c'])
+    expect(store.selectedBookUrls.size).toBe(0)
   })
 })
 

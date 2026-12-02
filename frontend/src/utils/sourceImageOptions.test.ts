@@ -5,7 +5,7 @@ import {
   parseSourceImageOptions,
   processSourceImageOptions,
   reserveImageSpace,
-  settleImageAspectRatio,
+  settleReaderImageLayout,
 } from './sourceImageOptions'
 
 // 取自真实插件(addComment)产生的 src: 段评图标 + 配置面板 click
@@ -204,187 +204,187 @@ describe('reserveImageSpace（用最小 DOM 桩，不依赖 jsdom）', () => {
     attrs?: Record<string, string>
     classes?: string[]
     style?: Record<string, string>
-    complete?: boolean
-    naturalWidth?: number
-    naturalHeight?: number
+    paragraphText?: string
+    containerSelector?: string
   }) {
     const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
     const classes = new Set(opts.classes ?? [])
     const style: Record<string, string> = { ...(opts.style ?? {}) }
-    const dataset: Record<string, string> = {}
-    const loadHandlers: Array<() => void> = []
+    const paragraph = opts.paragraphText === undefined
+      ? null
+      : { textContent: opts.paragraphText }
     const image = {
       style,
-      dataset,
-      classList: { contains: (name: string) => classes.has(name) },
-      hasAttribute: (name: string) => attrs.has(name),
-      complete: opts.complete,
-      naturalWidth: opts.naturalWidth,
-      naturalHeight: opts.naturalHeight,
-      addEventListener: (type: string, handler: () => void) => {
-        if (type === 'load') loadHandlers.push(handler)
+      closest: (selector: string) => {
+        if (!paragraph) return null
+        return opts.containerSelector && selector.includes(opts.containerSelector)
+          ? paragraph
+          : null
       },
+      classList: {
+        add: (name: string) => classes.add(name),
+        contains: (name: string) => classes.has(name),
+        remove: (name: string) => classes.delete(name),
+      },
+      hasAttribute: (name: string) => attrs.has(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
     }
-    return { image, loadHandlers, dataset }
+    return { image, classes }
   }
 
-  function runOn(images: Array<ReturnType<typeof makeImage>['image']>) {
-    const root = { querySelectorAll: () => images } as unknown as HTMLElement
+  function runOn(images: ReturnType<typeof makeImage>[]) {
+    const root = { querySelectorAll: () => images.map(({ image }) => image) } as unknown as HTMLElement
     reserveImageSpace(root)
     return images
   }
 
   it('leaves an image that already declares width and height alone', () => {
     // 书源插图常带这两个属性, 浏览器据此即可在加载前按比例占位。
-    const [image] = runOn([makeImage({ attrs: { width: '1024', height: '576' } }).image])
+    const [{ image }] = runOn([makeImage({ attrs: { width: '1024', height: '576' } })])
 
     expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
   })
 
-  it('reserves space when the image has no intrinsic size', () => {
-    const [image] = runOn([makeImage({ attrs: { src: 'a.jpg' } }).image])
+  it('reserves width and pending state without a misleading aspect ratio', () => {
+    const [{ image }] = runOn([makeImage({ attrs: { src: 'a.jpg' } })])
 
-    // width 与 aspect-ratio 必须成对: 未加载的图片固有宽度是 0,
-    // 没有确定宽度就换算不出占位高度。
     expect(image.style.width).toBe('100%')
-    expect(image.style.aspectRatio).toBe('16 / 9')
+    expect(image.style.aspectRatio).toBeUndefined()
     expect(image.style.height).toBe('auto')
+    expect(image.classList.contains('reader-image-pending')).toBe(true)
+    expect(image.classList.contains('reader-image-block')).toBe(true)
   })
 
-  it('reserves space when only one dimension is given', () => {
-    const [image] = runOn([makeImage({ attrs: { width: '1024' } }).image])
+  it('does not trust a single declared dimension', () => {
+    const [{ image }] = runOn([makeImage({ attrs: { width: '1024' } })])
 
     expect(image.style.width).toBe('100%')
-    expect(image.style.aspectRatio).toBe('16 / 9')
+    expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(true)
+    expect(image.classList.contains('reader-image-block')).toBe(true)
   })
 
   it('leaves commentary bubbles alone', () => {
     // 气泡有自己固定的行内尺寸, 再套宽高比会把它撑成整段高图。
-    const [image] = runOn([makeImage({ classes: ['source-inline-bubble'] }).image])
+    const [{ image }] = runOn([makeImage({ classes: ['source-inline-bubble'] })])
 
     expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
+  })
+
+  it('leaves source images with ,{json} options alone', () => {
+    const [{ image }] = runOn([makeImage({ attrs: { src: REAL_SRC } })])
+
+    expect(image.style.width).toBeUndefined()
+    expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
   })
 
   it('does not override a size the source already set', () => {
-    const [image] = runOn([makeImage({ style: { width: '110px' } }).image])
+    const [{ image }] = runOn([makeImage({ style: { width: '110px' } })])
 
     expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
   })
 
-  it('load 完成后把 16:9 占位换成图片固有比例(修复竖图拉伸)', () => {
-    // 竖版漫画页: 元素盒子若一直是 16:9, 位图会被压成横条。
-    const { image, loadHandlers } = makeImage({ attrs: { src: 'p1.jpg' } })
-    runOn([image])
-    expect(image.style.aspectRatio).toBe('16 / 9')
+  it('keeps body text illustrations inline', () => {
+    const [{ image }] = runOn([makeImage({
+      attrs: { src: 'inline.jpg' },
+      paragraphText: '正文和插图',
+      containerSelector: 'p',
+    })])
 
-    image.naturalWidth = 800
-    image.naturalHeight = 1200
-    loadHandlers.forEach((handler) => handler())
-
-    expect(image.style.aspectRatio).toBe('800 / 1200')
-    expect(image.style.width).toBe('100%')
-    expect(image.style.height).toBe('auto')
+    expect(image.style.width).toBeUndefined()
+    expect(image.style.aspectRatio).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
   })
 
-  it('缓存命中的 complete 图片同步结算固有比例, 不等 load 事件', () => {
-    const { image } = makeImage({
-      attrs: { src: 'cached.jpg' },
-      complete: true,
-      naturalWidth: 1080,
-      naturalHeight: 360,
-    })
-    runOn([image])
+  it('keeps mixed div illustrations inline', () => {
+    const [{ image }] = runOn([makeImage({
+      attrs: { src: 'inline-div.jpg' },
+      paragraphText: '正文和插图',
+      containerSelector: 'div',
+    })])
 
-    expect(image.style.aspectRatio).toBe('1080 / 360')
-  })
-
-  it('加载失败(naturalWidth 为 0)时保留 16:9 占位', () => {
-    const { image, loadHandlers } = makeImage({
-      attrs: { src: 'broken.jpg' },
-      complete: true,
-      naturalWidth: 0,
-      naturalHeight: 0,
-    })
-    runOn([image])
-
-    loadHandlers.forEach((handler) => handler())
-    expect(image.style.aspectRatio).toBe('16 / 9')
+    expect(image.style.width).toBeUndefined()
+    expect(image.classList.contains('reader-image-pending')).toBe(false)
+    expect(image.classList.contains('reader-image-block')).toBe(false)
   })
 })
 
-describe('settleImageAspectRatio（渲染后图片的比例结算，修复漫画拉伸）', () => {
-  function makeRenderedImage(opts: {
-    naturalWidth?: number
-    naturalHeight?: number
-    style?: Record<string, string>
-    dataset?: Record<string, string>
-    attrs?: Record<string, string>
-  }) {
-    const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
-    return {
-      style: { ...(opts.style ?? {}) },
-      dataset: { ...(opts.dataset ?? {}) },
-      hasAttribute: (name: string) => attrs.has(name),
-      naturalWidth: opts.naturalWidth,
-      naturalHeight: opts.naturalHeight,
+describe('settleReaderImageLayout', () => {
+  function loadedImage(classes: string[] = ['reader-image-pending', 'reader-image-block']) {
+    const style: Record<string, string> = {
+      width: '100%',
+      height: 'auto',
+      aspectRatio: '16 / 9',
+      minHeight: '200px',
+      maxHeight: '720px',
     }
+    const imageClasses = new Set(classes)
+    const image = {
+      naturalWidth: 720,
+      naturalHeight: 9000,
+      style: {
+        get aspectRatio() { return style.aspectRatio },
+        get minHeight() { return style.minHeight },
+        get maxHeight() { return style.maxHeight },
+        get height() { return style.height },
+        set height(value: string) { style.height = value },
+        removeProperty: (name: string) => {
+          const key = name === 'aspect-ratio'
+            ? 'aspectRatio'
+            : name === 'min-height'
+              ? 'minHeight'
+              : name === 'max-height'
+                ? 'maxHeight'
+                : name
+          delete style[key]
+        },
+      },
+      classList: {
+        contains: (name: string) => imageClasses.has(name),
+        remove: (name: string) => imageClasses.delete(name),
+      },
+    }
+    return { image, imageClasses, style }
   }
 
-  function cast(image: ReturnType<typeof makeRenderedImage>) {
-    return image as unknown as HTMLImageElement
-  }
+  it('uses natural dimensions and clears the fixed ratio after load', () => {
+    const { image, imageClasses, style } = loadedImage()
 
-  it('渲染后的图片(带占位标记)结算成固有比例, 竖版漫画不再压成横条', () => {
-    // 复现路径: reserveImageSpace 在游离 DOM 上写 16:9 占位并打标记,
-    // v-html 重新解析出的 <img> 由 load.capture 委托到这里结算。
-    const image = makeRenderedImage({
-      naturalWidth: 800,
-      naturalHeight: 1200,
-      style: { width: '100%', aspectRatio: '16 / 9', height: 'auto' },
-      dataset: { readerAspectFallback: '1' },
-      attrs: { src: 'p1.jpg' },
-    })
-    settleImageAspectRatio(cast(image))
-
-    expect(image.style.aspectRatio).toBe('800 / 1200')
-    expect(image.style.width).toBe('100%')
-    expect(image.style.height).toBe('auto')
+    expect(settleReaderImageLayout(image as unknown as HTMLImageElement)).toBe(true)
+    expect(imageClasses.has('reader-image-pending')).toBe(false)
+    expect(imageClasses.has('reader-image-block')).toBe(false)
+    expect(style.aspectRatio).toBeUndefined()
+    expect(style.height).toBe('auto')
+    expect(style.minHeight).toBeUndefined()
+    // 横向分页器会写 max-height 限制长图高度, 加载结算不能把它删掉。
+    expect(style.maxHeight).toBe('720px')
   })
 
-  it('比例已与固有尺寸一致时不改写', () => {
-    const image = makeRenderedImage({
-      naturalWidth: 1600,
-      naturalHeight: 900,
-      style: { aspectRatio: '16 / 9' },
-      dataset: { readerAspectFallback: '1' },
-    })
-    settleImageAspectRatio(cast(image))
+  it('does not settle an image before natural dimensions are available', () => {
+    const { image, imageClasses, style } = loadedImage()
+    image.naturalWidth = 0
+    image.naturalHeight = 0
 
-    expect(image.style.aspectRatio).toBe('16 / 9')
+    expect(settleReaderImageLayout(image as unknown as HTMLImageElement)).toBe(false)
+    expect(imageClasses.has('reader-image-pending')).toBe(true)
+    expect(style.aspectRatio).toBe('16 / 9')
   })
 
-  it('书源自己写的 aspect-ratio(无占位标记)不被改写', () => {
-    const image = makeRenderedImage({
-      naturalWidth: 800,
-      naturalHeight: 1200,
-      style: { aspectRatio: '4 / 3' },
-    })
-    settleImageAspectRatio(cast(image))
+  it('does not touch a source-sized image that was never marked as a block illustration', () => {
+    const { image, imageClasses, style } = loadedImage([])
 
-    expect(image.style.aspectRatio).toBe('4 / 3')
-  })
-
-  it('带 width/height 属性的图片不结算(比例由属性推导)', () => {
-    const image = makeRenderedImage({
-      naturalWidth: 800,
-      naturalHeight: 1200,
-      style: { aspectRatio: '16 / 9' },
-      dataset: { readerAspectFallback: '1' },
-      attrs: { width: '1024', height: '576' },
-    })
-    settleImageAspectRatio(cast(image))
-
-    expect(image.style.aspectRatio).toBe('16 / 9')
+    expect(settleReaderImageLayout(image as unknown as HTMLImageElement)).toBe(false)
+    expect(imageClasses.size).toBe(0)
+    expect(style.aspectRatio).toBe('16 / 9')
   })
 })
 
