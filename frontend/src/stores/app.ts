@@ -314,25 +314,8 @@ export const useAppStore = defineStore('app', () => {
   }
 
   // ─── User (single-user desktop: no auth) ───
-  const AUTO_CHECK_UPDATE_KEY = 'reader-auto-check-update'
-  const initialAutoCheckUpdate = (() => {
-    try {
-      return localStorage.getItem(AUTO_CHECK_UPDATE_KEY) !== '0'
-    } catch {
-      return true
-    }
-  })()
-  /** 启动时自动检查版本更新并在有更新时弹窗提示。 */
-  const autoCheckUpdate = ref(initialAutoCheckUpdate)
-
-  function setAutoCheckUpdate(value: boolean) {
-    autoCheckUpdate.value = value
-    try {
-      localStorage.setItem(AUTO_CHECK_UPDATE_KEY, value ? '1' : '0')
-    } catch {
-      // Ignore unavailable storage; keep runtime state anyway.
-    }
-  }
+  // 版本更新只在设置页手动检查（见 checkVersionUpdate），启动时不再自动
+  // 检查、也不再弹「发现新版本」弹窗，避免每次启动打断阅读。
 
   const versionUpdate = ref<VersionUpdateInfo | null>(null)
   const versionUpdateLoading = ref(false)
@@ -385,15 +368,6 @@ export const useAppStore = defineStore('app', () => {
       // 未真正开始下载(如已是最新版本), 不停留在进度弹窗。
       updateDialogVisible.value = false
     }
-  }
-
-  /** 应用启动时的自动检查, 受「自动检查更新」开关控制。 */
-  async function runStartupVersionCheck() {
-    if (!autoCheckUpdate.value) return
-    // 强制拉新: 启动检查若读缓存, 上次检查后新发布的版本要等缓存过期才可见,
-    // 用户感知就是「打开了应用却没有更新弹窗」。每次启动一次请求远低于限额。
-    // 失败静默: 离线/网络波动时不弹错误打扰。
-    await checkVersionUpdate(true, { notify: 'dialog', silent: true })
   }
 
   async function dismissVersionUpdateReminder(version = versionUpdate.value?.latestVersion || '') {
@@ -779,7 +753,7 @@ export const useAppStore = defineStore('app', () => {
     networkProxyMode, networkProxyUrl, networkProxyStatus, applyNetworkProxy, setNetworkProxy,
     searchConcurrency, setSearchConcurrency,
     versionUpdate, versionUpdateLoading, desktopUpdateLoading, desktopUpdateProgress, versionUpdateChecked, canCheckVersionUpdate, hasVersionUpdateReminder,
-    autoCheckUpdate, setAutoCheckUpdate, runStartupVersionCheck,
+    promptVersionUpdate,
     checkVersionUpdate, dismissVersionUpdateReminder, applyDesktopUpdate, cancelDesktopUpdate,
     showLoginModal, showSettingsDrawer, showSourceManager, showUserManager, showWebdavManager,
     showBookmarkManager, showTxtTocRuleManager, showReplaceRuleManager,

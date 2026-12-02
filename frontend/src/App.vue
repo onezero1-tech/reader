@@ -174,7 +174,6 @@ const stopTitlebarHeightSync = watch(
 )
 
 onMounted(() => {
-  void appStore.runStartupVersionCheck()
   void appStore.applyBossKey().catch(() => undefined)
   void appStore.detectBorderlessKind()
     .then(() => appStore.applyBorderlessMode())
