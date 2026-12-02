@@ -74,6 +74,22 @@
       </div>
       <div class="chapter-jump-actions">
         <button
+          class="jump-btn order-btn"
+          :class="{ on: catalogOrder === 'desc' }"
+          type="button"
+          :title="catalogOrder === 'asc' ? '当前正序（第 1 章在前），点击切换为逆序' : '当前逆序（最新章在前），点击切换为正序'"
+          :aria-label="catalogOrder === 'asc' ? '切换目录为逆序' : '切换目录为正序'"
+          :aria-pressed="catalogOrder === 'desc'"
+          @click="toggleCatalogOrder"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m3 16 4 4 4-4" />
+            <path d="M7 20V4" />
+            <path d="m21 8-4-4-4 4" />
+            <path d="M17 4v16" />
+          </svg>
+        </button>
+        <button
           class="jump-btn"
           title="跳到目录顶部"
           :disabled="!filteredChapters.length"
@@ -178,6 +194,7 @@ import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useReaderStore } from '../../stores/reader'
 import { useAppStore } from '../../stores/app'
 import { getCachedChapterUrls, getChapterWordCounts } from '../../api/bookshelf'
+import { loadCatalogOrder, saveCatalogOrder, type CatalogOrder } from '../../utils/catalogOrder'
 import type { Bookmark } from '../../types'
 
 const props = withDefaults(defineProps<{
@@ -207,19 +224,33 @@ const cachedChapterUrls = ref<Set<string>>(new Set())
 const chapterWordCounts = ref<Map<string, number>>(new Map())
 const chapterSearch = ref('')
 
+// ─── 目录正序/逆序 ───
+// 部分书源的目录按逆序返回（最新章在最前），阅读体验颠倒。这里提供展示层
+// 的排序切换，不改后端章节顺序与「上一章/下一章」的语义（避免与手机端
+// legado 的进度索引错位），只影响目录面板的列示顺序。偏好按书记在
+// localStorage（见 utils/catalogOrder.ts）。
+const catalogOrder = ref<CatalogOrder>('asc')
+
+function toggleCatalogOrder() {
+  catalogOrder.value = catalogOrder.value === 'asc' ? 'desc' : 'asc'
+  saveCatalogOrder(store.book?.bookUrl, catalogOrder.value)
+  // 切换后当前章位置变了，重新把当前章滚到可视区。
+  scrollToCurrent()
+}
+
 // Filtered chapters based on search
 const filteredChapters = computed(() => {
-  if (!chapterSearch.value.trim()) {
-    return store.chapters.map((chapter, index) => ({ ...chapter, index }))
-  }
+  const mapped = store.chapters.map((chapter, index) => ({ ...chapter, index }))
   const searchTerm = chapterSearch.value.toLowerCase().trim()
-  return store.chapters
-    .map((chapter, index) => ({ ...chapter, index }))
-    .filter(chapter => chapter.title.toLowerCase().includes(searchTerm))
+  const filtered = searchTerm
+    ? mapped.filter(chapter => chapter.title.toLowerCase().includes(searchTerm))
+    : mapped
+  return catalogOrder.value === 'desc' ? filtered.slice().reverse() : filtered
 })
 
 onMounted(() => {
   activeTab.value = props.initialTab
+  loadCatalogOrder(store.book?.bookUrl)
   scrollToCurrent()
   store.fetchBookmarks()
   void refreshCachedChapterState()
@@ -236,7 +267,8 @@ watch(() => props.initialTab, (tab) => {
   }
 })
 
-watch(() => store.book?.bookUrl, () => {
+watch(() => store.book?.bookUrl, (bookUrl) => {
+  loadCatalogOrder(bookUrl)
   void refreshCachedChapterState()
 })
 
@@ -714,6 +746,13 @@ function formatDate(ts?: number) {
 .jump-btn:disabled {
   opacity: 0.28;
   cursor: default;
+}
+
+.jump-btn.on {
+  opacity: 1;
+  border-color: rgba(201, 127, 58, 0.45);
+  background: rgba(201, 127, 58, 0.12);
+  color: var(--color-primary, #c97f3a);
 }
 
 .jump-btn svg {
