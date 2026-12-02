@@ -22,6 +22,7 @@ import { applyReplaceRulesInSandbox, getReplaceRules, type SandboxReplaceRuleSte
 import type { Book, BookChapter, Bookmark, ReplaceRule } from '../types'
 import { readHistoryStorageKey } from '../utils/readHistory'
 import { isLocalBook, isLocalTxtBook } from '../utils/localBook'
+import { loadCatalogOrder, saveCatalogOrder, type CatalogOrder } from '../utils/catalogOrder'
 import { rebuildLocalTxtTocs } from '../api/txtTocRule'
 import { PDF_PAGE_ATTR } from '../utils/pdfPages'
 import { saveRecentReadBook } from '../utils/recentBooks'
@@ -887,8 +888,33 @@ export const useReaderStore = defineStore('reader', () => {
     if (!title || !enabledTitleReplaceRules.value.length) return title
     return applyTitleReplaceRules(title)
   }
-  const hasNext = computed(() => currentIndex.value < chapters.value.length - 1)
-  const hasPrev = computed(() => currentIndex.value > 0)
+  /* ─── 目录排序（正序/逆序） ───
+   * 部分书源的目录按逆序返回（最新章在前）。这类书开成 'desc' 后：
+   * 1. 目录面板按第 1 章在前显示（组件直接读这个状态）；
+   * 2. 「下一章/上一章」方向随之对调 —— 下一章指向数组里 index-1，
+   *    即故事顺序上的下一章；TTS 连播、自动翻页、热键全部经由
+   *    nextChapter/prevChapter，因此自动一起纠正。
+   * 章节数组本身永远保持书源原始顺序，真实索引不变，本地与 legado 的
+   * 进度同步（按索引对章）不受影响。偏好按书（bookUrl）记在 localStorage。 */
+  const catalogOrder = ref<CatalogOrder>('asc')
+
+  function setCatalogOrder(order: CatalogOrder) {
+    catalogOrder.value = order
+    saveCatalogOrder(book.value?.bookUrl, order)
+  }
+
+  // 'asc'（书源原顺序）：下一章 = index+1。'desc'（书源为最新章在前，
+  // 界面已按第 1 章在前反转显示）：下一章 = index-1。
+  const hasNext = computed(() =>
+    catalogOrder.value === 'desc'
+      ? currentIndex.value > 0
+      : currentIndex.value < chapters.value.length - 1,
+  )
+  const hasPrev = computed(() =>
+    catalogOrder.value === 'desc'
+      ? currentIndex.value < chapters.value.length - 1
+      : currentIndex.value > 0,
+  )
 
   const readingProgress = computed(() => {
     if (chapters.value.length === 0) return '0%'
@@ -3711,6 +3737,7 @@ export const useReaderStore = defineStore('reader', () => {
     }
     chapterPreloadGeneration += 1
     book.value = b
+    catalogOrder.value = loadCatalogOrder(b.bookUrl)
     snapshotOpenPosition(b)
     appStore.setReadingSessionBook(b.bookUrl, b.name)
     chapters.value = []
@@ -4562,13 +4589,13 @@ export const useReaderStore = defineStore('reader', () => {
 
   async function nextChapter() {
     if (hasNext.value) {
-      await loadChapter(currentIndex.value + 1)
+      await loadChapter(catalogOrder.value === 'desc' ? currentIndex.value - 1 : currentIndex.value + 1)
     }
   }
 
   async function prevChapter() {
     if (hasPrev.value) {
-      await loadChapter(currentIndex.value - 1)
+      await loadChapter(catalogOrder.value === 'desc' ? currentIndex.value + 1 : currentIndex.value - 1)
     }
   }
 
@@ -4635,6 +4662,7 @@ export const useReaderStore = defineStore('reader', () => {
     legadoPositionRestoreCompleted.value = null
     bookLoadError.value = ''
     book.value = null
+    catalogOrder.value = 'asc'
     openPosition.value = null
     refreshing.value = false
     // 作废在飞请求的阶段提示持有者: 只清空 loadStage 的话, 旧请求后续的
@@ -4691,6 +4719,7 @@ export const useReaderStore = defineStore('reader', () => {
     legadoPositionRestore,
     legadoPositionRestoreCompleted,
     currentChapter, displayChapterTitle, displayTitleOf, hasNext, hasPrev, readingProgress,
+    catalogOrder, setCatalogOrder,
       loadBook, loadChapter, fetchChapterContent, setActiveChapterState, refreshContent, nextChapter, prevChapter, clear,
       chapterScrollProgress, setChapterScrollProgress,
       getPersistedReaderSession, restorePersistedSession, syncCurrentBookProgressToLegado,

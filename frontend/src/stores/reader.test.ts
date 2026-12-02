@@ -2395,3 +2395,123 @@ describe('reader switching book source', () => {
     expect(appStore.toasts.some((toast) => toast.message.includes('切换失败'))).toBe(true)
   })
 })
+
+describe('reader catalog order（正序/逆序）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key: string) => storage.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      removeItem: vi.fn((key: string) => storage.delete(key)),
+      clear: vi.fn(() => storage.clear()),
+    })
+    vi.mocked(getBookContent).mockReset()
+    vi.mocked(getBookContent).mockResolvedValue('章节正文')
+    vi.mocked(getBookInfo).mockReset()
+    vi.mocked(getBookInfo).mockResolvedValue({
+      name: '测试书籍', author: '测试作者', origin: 'test-source', bookUrl: 'https://example.test/book',
+    })
+    vi.mocked(getChapterList).mockReset()
+    vi.mocked(saveBookProgress).mockReset()
+    vi.mocked(saveBookProgress).mockResolvedValue('ok')
+    vi.mocked(syncLegadoBookProgress).mockReset()
+    vi.mocked(uploadLegadoBookProgress).mockReset()
+    vi.stubGlobal('window', {
+      setTimeout: (handler: () => void, ms?: number) => setTimeout(handler, ms),
+      clearTimeout: (id: number) => clearTimeout(id),
+    })
+  })
+
+  const chapters = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ title: `第${i + 1}章`, url: `ch-${i}`, index: i }))
+
+  function makeStore(bookUrl = 'https://example.test/desc-book') {
+    const appStore = useAppStore()
+    appStore.setLegadoSyncEnabled(false)
+    appStore.setOnlineStatus(false)
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '逆序书',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl,
+    }
+    readerStore.chapters = chapters(3)
+    return { appStore, readerStore, bookUrl }
+  }
+
+  it('keeps asc navigation unchanged by default', async () => {
+    const { readerStore } = makeStore()
+    readerStore.currentIndex = 1
+    expect(readerStore.hasNext).toBe(true)
+    expect(readerStore.hasPrev).toBe(true)
+
+    await readerStore.nextChapter()
+    expect(readerStore.currentIndex).toBe(2)
+    await readerStore.prevChapter()
+    expect(readerStore.currentIndex).toBe(1)
+  })
+
+  it('flips next/prev and boundary flags for a reversed-catalog book', async () => {
+    const { readerStore, bookUrl } = makeStore()
+    readerStore.currentIndex = 1
+
+    readerStore.setCatalogOrder('desc')
+    expect(localStorage.getItem(`reader-catalog-order:${bookUrl}`)).toBe('desc')
+
+    // 逆序书源: 数组里 index-1 才是故事顺序的「下一章」。
+    await readerStore.nextChapter()
+    expect(readerStore.currentIndex).toBe(0)
+
+    // 数组头部 = 故事结尾: 没有「下一章」，但还能往回（index+1）。
+    expect(readerStore.hasNext).toBe(false)
+    expect(readerStore.hasPrev).toBe(true)
+
+    await readerStore.prevChapter()
+    expect(readerStore.currentIndex).toBe(1)
+    await readerStore.prevChapter()
+    expect(readerStore.currentIndex).toBe(2)
+
+    // 数组末尾 = 故事开头（最新章）: 没有「上一章」。
+    expect(readerStore.hasPrev).toBe(false)
+    expect(readerStore.hasNext).toBe(true)
+  })
+
+  it('restores the per-book order on loadBook and resets for other books', async () => {
+    const bookUrl = 'https://example.test/order-book'
+    localStorage.setItem(`reader-catalog-order:${bookUrl}`, 'desc')
+    const appStore = useAppStore()
+    appStore.setLegadoSyncEnabled(false)
+    const readerStore = useReaderStore()
+
+    vi.mocked(getChapterList).mockResolvedValue(chapters(2))
+    await readerStore.loadBook({
+      name: '逆序书',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl,
+      durChapterIndex: 0,
+      durChapterPos: 0,
+      durChapterTime: 1_700_000_000_000,
+    })
+    expect(readerStore.catalogOrder).toBe('desc')
+
+    // 换一本没有标记的书：回到默认正序。
+    vi.mocked(getChapterList).mockResolvedValue(chapters(1))
+    await readerStore.loadBook({
+      name: '正常书',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/normal-book',
+      durChapterIndex: 0,
+      durChapterPos: 0,
+      durChapterTime: 1_700_000_000_000,
+    })
+    expect(readerStore.catalogOrder).toBe('asc')
+  })
+})

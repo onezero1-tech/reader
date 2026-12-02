@@ -398,7 +398,9 @@
         <button v-if="canAddToShelf" @click="addCurrentBookToShelf">
           {{ addingToShelf ? '正在加入…' : '加入书架' }}
         </button>
-        <button :disabled="store.currentIndex <= 0 || store.loading" @click="prevChapterFromContextMenu">上一章</button>
+        <!-- 方向跟随 store.hasPrev/hasNext：逆序书源（catalogOrder=desc）下
+             「上一章」实际走 index+1，不能用 currentIndex<=0 判断禁用。 -->
+        <button :disabled="!store.hasPrev || store.loading" @click="prevChapterFromContextMenu">上一章</button>
         <button :disabled="!store.hasNext || store.loading" @click="nextChapterFromContextMenu">下一章</button>
         <button @click="openCatalogFromContextMenu">目录</button>
         <button
@@ -1953,8 +1955,8 @@ function pageBackward() {
 
 /** 声明"这次进上一章要落在末页"。只在左右分页下的跨章回退调用。 */
 function markLandOnPrevChapterLastPage() {
-  const targetIndex = store.currentIndex - 1
-  if (targetIndex < 0) return
+  const targetIndex = store.currentIndex - navStep()
+  if (targetIndex < 0 || targetIndex >= store.chapters.length) return
   pendingPrevChapterLandingIndex = targetIndex
 }
 
@@ -2144,9 +2146,18 @@ async function jumpToRenderedContinuousChapter(targetIndex: number) {
   return true
 }
 
+/**
+ * 阅读方向步长：正常书源 +1（下一章 = index+1）；逆序书源
+ * （catalogOrder='desc'，书源目录最新章在前）-1（下一章 = index-1）。
+ * 章节数组本身保持书源原始顺序，真实索引不变，只是导航方向对调。
+ */
+function navStep(): 1 | -1 {
+  return store.catalogOrder === 'desc' ? -1 : 1
+}
+
 async function prevChapter() {
-  const targetIndex = store.currentIndex - 1
-  if (targetIndex < 0) {
+  const targetIndex = store.currentIndex - navStep()
+  if (targetIndex < 0 || targetIndex >= store.chapters.length) {
     clearPendingPrevChapterLanding()
     return
   }
@@ -2181,8 +2192,14 @@ async function prevChapter() {
 }
 
 async function nextChapter() {
-  let targetIndex = store.currentIndex + 1
-  if (targetIndex >= store.chapters.length) {
+  let targetIndex = store.currentIndex + navStep()
+  if (targetIndex < 0 || targetIndex >= store.chapters.length) {
+    if (store.catalogOrder === 'desc') {
+      // 逆序书源走到数组头部（index 0 再往前没有更早的章），即故事结尾；
+      // 新章节出现在数组另一端，这里不需要检查更新。
+      appStore.showToast('已经是最后一章了', 'success')
+      return
+    }
     // 已到目录末尾: 静默检查书源新章节(60 秒节流), 有更新则接着往下读
     const added = await store.refreshTocFromSource(TOC_END_CHECK_INTERVAL_MS)
     if (added <= 0) {

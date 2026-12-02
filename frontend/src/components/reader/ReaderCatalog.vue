@@ -75,11 +75,11 @@
       <div class="chapter-jump-actions">
         <button
           class="jump-btn order-btn"
-          :class="{ on: catalogOrder === 'desc' }"
+          :class="{ on: store.catalogOrder === 'desc' }"
           type="button"
-          :title="catalogOrder === 'asc' ? '当前正序（第 1 章在前），点击切换为逆序' : '当前逆序（最新章在前），点击切换为正序'"
-          :aria-label="catalogOrder === 'asc' ? '切换目录为逆序' : '切换目录为正序'"
-          :aria-pressed="catalogOrder === 'desc'"
+          :title="store.catalogOrder === 'asc' ? '按书源原始顺序排列；若最新章在前，点击切换为第 1 章在前（同时纠正上一章/下一章方向）' : '已按第 1 章在前排列，上一章/下一章方向已纠正；点击恢复书源原顺序'"
+          :aria-label="store.catalogOrder === 'asc' ? '切换目录为第 1 章在前（纠正阅读方向）' : '恢复目录为书源原始顺序'"
+          :aria-pressed="store.catalogOrder === 'desc'"
           @click="toggleCatalogOrder"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -194,7 +194,6 @@ import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useReaderStore } from '../../stores/reader'
 import { useAppStore } from '../../stores/app'
 import { getCachedChapterUrls, getChapterWordCounts } from '../../api/bookshelf'
-import { loadCatalogOrder, saveCatalogOrder, type CatalogOrder } from '../../utils/catalogOrder'
 import type { Bookmark } from '../../types'
 
 const props = withDefaults(defineProps<{
@@ -225,15 +224,12 @@ const chapterWordCounts = ref<Map<string, number>>(new Map())
 const chapterSearch = ref('')
 
 // ─── 目录正序/逆序 ───
-// 部分书源的目录按逆序返回（最新章在最前），阅读体验颠倒。这里提供展示层
-// 的排序切换，不改后端章节顺序与「上一章/下一章」的语义（避免与手机端
-// legado 的进度索引错位），只影响目录面板的列示顺序。偏好按书记在
-// localStorage（见 utils/catalogOrder.ts）。
-const catalogOrder = ref<CatalogOrder>('asc')
+// 状态与切换逻辑收在 reader store（catalogOrder / setCatalogOrder）：
+// 目录面板列示顺序、正文上一章/下一章方向、TTS 连播共用同一状态，
+// 偏好按书持久化在 localStorage，开书（loadBook）时按 bookUrl 自动恢复。
 
 function toggleCatalogOrder() {
-  catalogOrder.value = catalogOrder.value === 'asc' ? 'desc' : 'asc'
-  saveCatalogOrder(store.book?.bookUrl, catalogOrder.value)
+  store.setCatalogOrder(store.catalogOrder === 'asc' ? 'desc' : 'asc')
   // 切换后当前章位置变了，重新把当前章滚到可视区。
   scrollToCurrent()
 }
@@ -245,12 +241,11 @@ const filteredChapters = computed(() => {
   const filtered = searchTerm
     ? mapped.filter(chapter => chapter.title.toLowerCase().includes(searchTerm))
     : mapped
-  return catalogOrder.value === 'desc' ? filtered.slice().reverse() : filtered
+  return store.catalogOrder === 'desc' ? filtered.slice().reverse() : filtered
 })
 
 onMounted(() => {
   activeTab.value = props.initialTab
-  loadCatalogOrder(store.book?.bookUrl)
   scrollToCurrent()
   store.fetchBookmarks()
   void refreshCachedChapterState()
@@ -267,8 +262,8 @@ watch(() => props.initialTab, (tab) => {
   }
 })
 
-watch(() => store.book?.bookUrl, (bookUrl) => {
-  loadCatalogOrder(bookUrl)
+watch(() => store.book?.bookUrl, () => {
+  // 排序偏好已在 loadBook 里按新书的 bookUrl 恢复，这里只需刷新缓存状态。
   void refreshCachedChapterState()
 })
 
