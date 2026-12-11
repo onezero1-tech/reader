@@ -7063,13 +7063,15 @@ fn parse_range_end(range_header: Option<&str>) -> Option<u64> {
     let value = range_header?.trim();
     let spec = value.strip_prefix("bytes=")?.trim();
     let first = spec.split(',').next()?.trim();
-    let (_, end) = first.split_once('-')?;
+    let (start, end) = first.split_once('-')?;
     let end = end.trim();
-    if end.is_empty() {
-        None
-    } else {
-        end.parse::<u64>().ok()
+    // 后缀区间 `bytes=-500` 的 "500" 是"最后 N 字节"的长度, 不是终点下标;
+    // 直接当成 `0-500` 截断会把响应头部区间弄错。按文档约定返回 None,
+    // 调用方走整读路径。
+    if end.is_empty() || start.trim().is_empty() {
+        return None;
     }
+    end.parse::<u64>().ok()
 }
 
 /// 解析客户端 Range 头的起点: `bytes=100-` / `bytes=100-200` → `Some(100)`。
