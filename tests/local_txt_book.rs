@@ -347,7 +347,7 @@ async fn txt_import_saves_book_index_and_content_for_server_bookshelf() {
         std::fs::remove_dir_all(&storage_dir).unwrap();
     }
     let service = reader_rust::service::local_txt_book::LocalTxtBookService::new(&storage_dir);
-    let bytes = "第1章 开始\n这里是第一章内容。\n第二章 后来\n这里是第二章内容。".as_bytes();
+    let bytes = "第1章 开始\n这里是第一章内容。\n第二章 后来\n第二章内容。".as_bytes();
 
     let book = service
         .import_txt_book("alice", "测试小说.txt", bytes)
