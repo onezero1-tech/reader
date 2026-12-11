@@ -13,9 +13,16 @@ use reader_rust::model::book_source::book_source_from_value;
 use reader_rust::parser::js::{eval_js, with_source};
 
 fn source_with(login_url: &str, login_ui: &str) -> reader_rust::model::book_source::BookSource {
+    source_at("https://example.test", login_url, login_ui)
+}
+
+/// 变量类用例必须用独立地址: 会话状态按书源地址隔离, 两个用例共用同一地址时,
+/// 并行线程会互相覆盖对方刚写入的变量（`cargo test` 默认并行）。
+/// 与 `source_login_header_semantics` 的注释同一约定。
+fn source_at(url: &str, login_url: &str, login_ui: &str) -> reader_rust::model::book_source::BookSource {
     book_source_from_value(serde_json::json!({
         "bookSourceName": "示例源",
-        "bookSourceUrl": "https://example.test",
+        "bookSourceUrl": url,
         "loginUrl": login_url,
         "loginUi": login_ui,
     }))
@@ -60,7 +67,7 @@ fn missing_login_url_reads_empty() {
 /// `unexpected token: 'undefined'`。
 #[test]
 fn get_variable_returns_empty_string_when_unset() {
-    let source = source_with("", "");
+    let source = source_at("https://var-unset.test", "", "");
     let out = with_source(&source, || {
         eval_js(
             r#"
@@ -79,7 +86,7 @@ var v = source.getVariable();
 /// 首次初始化链路：空变量 → 写入 → 立刻读回 → 可 JSON.parse。
 #[test]
 fn variable_round_trip_supports_first_run_init() {
-    let source = source_with("", "");
+    let source = source_at("https://var-roundtrip.test", "", "");
     let out = with_source(&source, || {
         eval_js(
             r#"
