@@ -11,11 +11,18 @@
 // `<style>` 当可见文本。只有预取/切章这条字符串路径会漏。因此在字符串路径上
 // 必须显式丢掉 `<style>` / `<script>` / `<head>` 整段，而不是只匹配标签名。
 
+import { SPEECH_BLOCK_TAGS } from './speechParagraphs'
+import { cleanReadAloudText, decodeReadAloudEntities } from './readAloudText'
+
 /** 整段丢弃：内容不是正文，但会被标签正则原样留下。`head` 里还有 `<title>`。 */
 const NON_CONTENT_BLOCK = /<(script|style|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi
 /** 未闭合的同类标签：只摘掉开标签，内容留着（宁可多念一段，也不能吞掉正文）。 */
 const NON_CONTENT_OPEN_TAG = /<\/?(?:script|style|head)\b[^>]*>/gi
 const HTML_COMMENT = /<!--[\s\S]*?-->/g
+
+const SPEECH_BLOCK_TAG_SET: ReadonlySet<string> = new Set(SPEECH_BLOCK_TAGS)
+const HTML_TAG = /<\/?[a-z][^>]*>/gi
+const HTML_TAG_NAME = /^<\s*(\/?)\s*([a-z][\w:-]*)\b/i
 
 /**
  * 去掉「看起来像 HTML 但读者看不到」的部分，并保留原文（不做换行/分段）。
@@ -30,40 +37,124 @@ export function stripInvisibleMarkup(html: string): string {
     .replace(NON_CONTENT_OPEN_TAG, ' ')
 }
 
+/** 字符串路径上的文本归一化，与 DOM 的 `normalizeSpeechBlockText` 共用同一套清洗。 */
+function normalizeParagraphText(text: string): string {
+  return cleanReadAloudText(text)
+}
+
+/**
+ * 把 HTML 按「DOM 的块级取段规则」拆成段落。
+ *
+ * 不能只按结束标签一条条切：DOM 的 `pickSpeechBlocks` 会跳过还有段落子块的
+ * 容器，只保留最内层块。这里用轻量栈模拟同一件事：
+ *  - 文本只归到最近的块级段落下；
+ *  - 块里出现后代块时，本块不再单独成段；
+ *  - `<br>` 是段落边界；`</td>` / `</th>` 只补空格；
+ *  - 连续重复段落按 `pickSpeechBlocks` 的规则去重。
+ */
+function splitHtmlIntoSpeechParagraphs(html: string): string[] {
+  interface Frame {
+    tag: string
+    parts: string[]
+    hasSpeechDescendant: boolean
+  }
+
+  const frames: Frame[] = []
+  const paragraphs: string[] = []
+  let lastIndex = 0
+
+  const appendText = (text: string) => {
+    const frame = frames[frames.length - 1]
+    if (frame) frame.parts.push(text)
+  }
+
+  const openBlock = (tag: string) => {
+    for (const frame of frames) frame.hasSpeechDescendant = true
+    frames.push({ tag, parts: [], hasSpeechDescendant: false })
+  }
+
+  const closeBlock = (tag: string) => {
+    let frameIndex = frames.length - 1
+    while (frameIndex >= 0 && frames[frameIndex].tag !== tag) frameIndex--
+    if (frameIndex < 0) return
+    const frame = frames[frameIndex]
+    frames.length = frameIndex
+    if (!frame.hasSpeechDescendant) {
+      // pre 里的换行不是朗读段落边界，压成空格。
+      const text = frame.tag === 'pre'
+        ? frame.parts.join('').replace(/\n+/g, ' ')
+        : frame.parts.join('')
+      paragraphs.push(text)
+    }
+  }
+
+  const appendSeparator = () => {
+    const frame = frames[frames.length - 1]
+    if (frame) frame.parts.push(' ')
+  }
+
+  /** `<br>` 先记换行，收口时再切段。 */
+  const appendLineBreak = () => {
+    const frame = frames[frames.length - 1]
+    if (frame) frame.parts.push('\n')
+  }
+
+  const handleTag = (tagHtml: string) => {
+    const match = HTML_TAG_NAME.exec(tagHtml)
+    if (!match) return
+    const closing = Boolean(match[1])
+    const tag = match[2].toLowerCase()
+    const selfClosing = /\/\s*>$/.test(tagHtml)
+
+    if (tag === 'br') {
+      appendLineBreak()
+      return
+    }
+    if (closing) {
+      if (tag === 'td' || tag === 'th') appendSeparator()
+      if (SPEECH_BLOCK_TAG_SET.has(tag)) closeBlock(tag)
+      return
+    }
+    if (selfClosing) return
+    if (SPEECH_BLOCK_TAG_SET.has(tag)) openBlock(tag)
+  }
+
+  for (const match of html.matchAll(HTML_TAG)) {
+    const index = match.index ?? 0
+    appendText(html.slice(lastIndex, index))
+    handleTag(match[0])
+    lastIndex = index + match[0].length
+  }
+  appendText(html.slice(lastIndex))
+
+  const normalized: string[] = []
+  let lastText = ''
+  for (const rawParagraph of paragraphs) {
+    // `<br>` 留下的换行在这里切成独立段落，与 DOM 拆 `<p>` 的结果对齐。
+    const lines = decodeReadAloudEntities(rawParagraph).split(/\n+/)
+    for (const rawLine of lines) {
+      const paragraph = normalizeParagraphText(rawLine)
+      if (!paragraph || paragraph === lastText) continue
+      normalized.push(paragraph)
+      lastText = paragraph
+    }
+  }
+  return normalized
+}
+
 /**
  * 章节正文 → 段落文本。
  *
- * 纯文本（不含标签）按行切；HTML 则先把块级标签换成换行再去标签、解常见实体。
- * 与 `ReaderView.formatChapterHtml` 的纯文本分支保持一致的切分方式。
- *
- * 段落边界必须与 `speechParagraphs.ts` 的 `SPEECH_BLOCK_TAGS` 完全一致：
- * 当前章按 DOM 块取段，跨章预取按这里的结束标签切段，两边不一致会让
- * `paragraphIndex` 错位，表现为高亮跑到别的段或别的表格格子上（issue #57）。
+ * 纯文本按行切；HTML 按 DOM 块级规则取最内层段落。`<br>` 切段，表格单元格
+ * 之间补空格，`<pre>` 内换行压成空格；标题不参与朗读。
  */
 export function splitChapterContentIntoParagraphs(content: string): string[] {
-  let text = content
-  if (/<[a-z][\s\S]*>/i.test(content)) {
-    // 正文内的小标题先整块换成换行，再走下面的块级切分：既不参与朗读，
-    // 也不会粘到后一段开头。章节大标题由调用方显式插到第 0 段（对齐 legado）。
-    text = stripInvisibleMarkup(content)
-      .replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi, '\n')
-      .replace(/<br\s*\/?>/gi, '\n')
-      // 单元格之间补一个空格：浏览器 `innerText` 会把同一行的 td/th 用空白分开，
-      // 直接去掉标签会粘成「姓名身份」，与 DOM 取到的文本对不上。
-      .replace(/<\/(td|th)>/gi, ' ')
-      // 正文内的小标题同样换行，避免标题文字粘到后一段开头。
-      // 标题本身不在段落名单内，不参与朗读。
-      .replace(/<\/(p|div|section|article|blockquote|li|dl|dt|dd|tr|caption|figcaption|pre|h\d)>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;/gi, "'")
-      .replace(/&amp;/gi, '&')
+  if (!/<[a-z][\s\S]*>/i.test(content)) {
+    return decodeReadAloudEntities(content)
+      .split(/\n/)
+      .map((line) => normalizeParagraphText(line.replace(/^[\u3000\u00A0 \t]+/, '')))
+      .filter(Boolean)
   }
-  return text
-    .split(/\n/)
-    .map((line) => line.replace(/^[\u3000\u00A0 \t]+/, '').trim())
-    .filter(Boolean)
+
+  return splitHtmlIntoSpeechParagraphs(stripInvisibleMarkup(content))
 }

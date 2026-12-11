@@ -1,12 +1,24 @@
-import { nextTick, ref } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 import type { useReaderStore } from '../stores/reader'
+import { clearContinuousPageHistory, isPageScrollAnimating, shiftContinuousPageHistory } from '../utils/readerPaging'
 
 type ReaderStore = ReturnType<typeof useReaderStore>
 
 /** 「正在加载下一章…」的延迟显示时长: 短到不显得迟钝, 长到足以让命中预载的
  *  微任务路径在提示渲染出来之前就结束。 */
 const CONTINUOUS_LOADING_INDICATOR_DELAY_MS = 150
+
+/**
+ * 连续阅读只保留当前视口附近的一段窗口，不再把所有读过的章节一直挂到 DOM 上。
+ * 前方留 2 章回看缓冲；后方只留两屏内可见章节和紧邻下一章，更远的下游在滚到
+ * 附近时按需加载。这样 DOM、正文 HTML 字符串和内存占用都有上界。
+ */
+const CONTINUOUS_KEEP_PREVIOUS_CHAPTERS = 2
+/** 章节切换后等滚动/翻页动画稍微稳定再裁，避免和用户的滚动争夺 scrollTop。 */
+const CONTINUOUS_PRUNE_DELAY_MS = 200
+/** 翻页补间/章节加载还没结束时，延后重试裁剪。 */
+const CONTINUOUS_PRUNE_RETRY_MS = 300
 
 export interface ContinuousChapterItem {
   index: number
@@ -36,6 +48,9 @@ export function useContinuousReading(
   const previousAutoLoadArmed = ref(false)
   let continuousStateSyncTimer: number | null = null
   let continuousGeneration = 0
+  let continuousPruneTimer: number | null = null
+  let continuousPruneRetryTimer: number | null = null
+  let continuousPruneInFlight = false
   // 「正在加载下一章…」的延迟显示: 命中预载时取正文只是一个微任务, 提示却会被
   // 渲染出来闪一下 —— 那正是用户眼里"预加载没生效"的观感。真正要等网络时,
   // 延迟远小于一次请求的耗时, 不会让人觉得没反应。
@@ -43,6 +58,12 @@ export function useContinuousReading(
   // 用独立的布尔量守重入, 而不是 continuousLoadingNext —— 后者现在带 150ms
   // 延迟显示, 不能兼作"正在填充尾部"的同步标志(否则滚动事件会重复进入本函数)。
   let continuousNextInFlight = false
+
+  // 换书/换源（bookUrl 变化）时整表作废：连读列表里每个章节对象的标题、正文
+  // 与章节地址都属于上一本书（或上一个书源）。store.content 的 watch 只会就
+  // 地改写当前章，紧随其后的预取章节仍会原样显示旧源内容（issue #61：换源后
+  // 往下读还是旧源正文）。等新目录就绪后再由 initializeContinuousChapters 重建。
+  watch(() => store.book?.bookUrl, () => clearContinuousChapters())
 
   function showContinuousNextIndicatorSoon() {
     if (continuousLoadingNext.value || continuousNextIndicatorTimer !== null) return
@@ -60,13 +81,76 @@ export function useContinuousReading(
     continuousLoadingNext.value = false
   }
 
+  /** 章节切换/同步状态后安排一次窗口裁剪；连续滚动时也按固定间隔执行，
+   *  避免列表在用户暂停前无限增长。 */
+  function scheduleContinuousPrune() {
+    if (typeof window === 'undefined' || !isContinuousMode.value) return
+    if (continuousPruneTimer !== null) return
+    continuousPruneTimer = window.setTimeout(() => {
+      continuousPruneTimer = null
+      void pruneReadChapters(store.currentIndex)
+    }, CONTINUOUS_PRUNE_DELAY_MS)
+  }
+
+  function scheduleContinuousPruneRetry() {
+    if (typeof window === 'undefined') return
+    if (continuousPruneRetryTimer !== null) return
+    continuousPruneRetryTimer = window.setTimeout(() => {
+      continuousPruneRetryTimer = null
+      void pruneReadChapters(store.currentIndex)
+    }, CONTINUOUS_PRUNE_RETRY_MS)
+  }
+
   async function pruneReadChapters(targetIndex = store.currentIndex) {
-    if (!hideReadChaptersMode.value) return
-    const kept = continuousChapters.value.filter((chapter) => chapter.index >= targetIndex)
+    if (!isContinuousMode.value) return
+    if (continuousPruneInFlight) {
+      scheduleContinuousPruneRetry()
+      return
+    }
+    const container = scrollContainerRef.value
+    // 翻页补间进行中改列表会同时改变 scrollHeight 和 scrollTop，补间会被打断；
+    // 章节正文还在加载时裁掉边界章节也会让加载结果落空。都延后到稳定后再裁。
+    if (isPageScrollAnimating(container) || continuousLoadingPrev.value || continuousNextInFlight) {
+      scheduleContinuousPruneRetry()
+      return
+    }
+
+    // 隐藏已读仍按原语义只保留当前章及之后的章节；普通模式只在视口前留 2 章。
+    // 下方按 DOM 可见范围保留（见下），当前视口内的内容绝不会被裁掉。
+    const keepFrom = hideReadChaptersMode.value
+      ? targetIndex
+      : Math.max(0, targetIndex - CONTINUOUS_KEEP_PREVIOUS_CHAPTERS)
+    // 目标章还没进入列表（初始化/跳章尚未完成）时不能按它裁剪，否则会把列表裁空。
+    if (!continuousChapters.value.some((chapter) => chapter.index === targetIndex)) return
+
+    // 向下不凭 index 硬删：只删「两屏之外、反正还看不见」的下游章节。
+    // 这样既不会把当前视口里的内容裁掉，也能在用户一路回看时不让远端
+    // 已加载章节永远留在 DOM 里。没有可用 DOM 时保持全部下游（保守）。
+    let keepTo = Number.POSITIVE_INFINITY
+    if (container && typeof container.querySelectorAll === 'function') {
+      const safeBottom = container.scrollTop + container.clientHeight * 2
+      // 列表尾部可能刚追加、Vue 还没渲染；用数组索引兜住，避免误删未上屏的新章。
+      let lastLoaded = continuousChapters.value[continuousChapters.value.length - 1]?.index ?? targetIndex
+      let lastVisible = targetIndex
+      for (const section of Array.from(
+        container.querySelectorAll<HTMLElement>('.continuous-chapter'),
+      )) {
+        const index = Number(section.dataset.chapterIndex)
+        if (!Number.isFinite(index)) continue
+        lastLoaded = Math.max(lastLoaded, index)
+        if (section.offsetTop <= safeBottom) lastVisible = Math.max(lastVisible, index)
+      }
+      // 保留两屏内可见章节 + 紧邻的下一章；更远的下游滚动到附近再按需加载。
+      keepTo = Math.min(lastLoaded, Math.max(targetIndex, lastVisible + 1))
+    }
+
+    const kept = continuousChapters.value.filter(
+      (chapter) => chapter.index >= keepFrom && chapter.index <= keepTo,
+    )
     if (kept.length === continuousChapters.value.length) return
 
     const firstKept = kept[0]
-    const container = scrollContainerRef.value
+    const removedAbove = (continuousChapters.value[0]?.index ?? keepFrom) < keepFrom
     const anchorSelector = firstKept
       ? `.continuous-chapter[data-chapter-index="${firstKept.index}"]`
       : ''
@@ -78,26 +162,45 @@ export function useContinuousReading(
     // 使用裁剪前的值做补偿, 否则被截断后的值与负位移叠加, 会把视口拉回列表开头。
     const previousScrollTop = container?.scrollTop ?? null
 
-    continuousChapters.value = kept
-    await nextTick()
-    if (
-      previousAnchorOffset == null
-      || previousScrollTop == null
-      || !container
-      || !anchorSelector
-    ) return
-    // overflow-anchor: none disabled native anchoring, so pin the first kept
-    // chapter when the read sections above it are pruned. Without this the
-    // viewport drops toward the chapter tail and the position restore then
-    // visibly scrolls it back to the top.
-    const anchor = container.querySelector(anchorSelector) as HTMLElement | null
-    if (!anchor) return
-    const anchorDelta = anchor.offsetTop - previousAnchorOffset
-    if (anchorDelta === 0) return
-    container.scrollTo({
-      top: Math.max(0, previousScrollTop + anchorDelta),
-      behavior: 'instant',
-    })
+    continuousPruneInFlight = true
+    const generation = continuousGeneration
+    try {
+      continuousChapters.value = kept
+      await nextTick()
+      if (generation !== continuousGeneration || !isContinuousMode.value) return
+      if (
+        previousAnchorOffset == null
+        || previousScrollTop == null
+        || !container
+        || !anchorSelector
+      ) {
+        // 没有可用的锚点就无法换算历史坐标，只能作废。
+        if (removedAbove) clearContinuousPageHistory(container)
+        return
+      }
+      // overflow-anchor: none disabled native anchoring, so pin the first kept
+      // chapter when the read sections above it are pruned. Without this the
+      // viewport drops toward the chapter tail and the position restore then
+      // visibly scrolls it back to the top.
+      const anchor = container.querySelector(anchorSelector) as HTMLElement | null
+      if (!anchor) {
+        if (removedAbove) clearContinuousPageHistory(container)
+        return
+      }
+      const anchorDelta = anchor.offsetTop - previousAnchorOffset
+      if (removedAbove) {
+        // 上方章节被删后，保留下来的页起点整体上移；直接清空会让跨章回退
+        // 退化成行盒反推，章节间隙里容易差一行，所以能换算就换算。
+        shiftContinuousPageHistory(container, anchorDelta)
+      }
+      if (anchorDelta === 0) return
+      container.scrollTo({
+        top: Math.max(0, previousScrollTop + anchorDelta),
+        behavior: 'instant',
+      })
+    } finally {
+      continuousPruneInFlight = false
+    }
   }
 
   async function buildContinuousChapter(index: number, forceRefresh = false, reportStage = false) {
@@ -195,7 +298,7 @@ export function useContinuousReading(
   async function syncContinuousToStoreState() {
     if (!isContinuousMode.value || suppressContinuousSync.value || store.loading || !store.chapters[store.currentIndex]) return
 
-    pruneReadChapters(store.currentIndex)
+    scheduleContinuousPrune()
     const current = getContinuousChapter(store.currentIndex)
     if (current) {
       if (current.content !== store.content) {
@@ -342,10 +445,25 @@ export function useContinuousReading(
     }
   }
 
+  /**
+   * `handleScroll` 每个 scroll 事件都要按当前章节定位，原来每次都
+   * `querySelectorAll` 扫一遍整棵滚动子树；连续阅读挂 3~5 章时那是几千个
+   * 节点，一秒上百次 scroll 事件下来全是白扫。章节列表只在
+   * `continuousChapters` 整体替换时变，按这个信号失效即可。
+   */
+  let continuousSectionsCache: HTMLElement[] | null = null
+  watch(continuousChapters, () => {
+    continuousSectionsCache = null
+  }, { flush: 'post' })
+
   function getContinuousSections() {
+    if (continuousSectionsCache) return continuousSectionsCache
     const container = scrollContainerRef.value
     if (!container) return [] as HTMLElement[]
-    return Array.from(container.querySelectorAll('.continuous-chapter')) as HTMLElement[]
+    continuousSectionsCache = Array.from(
+      container.querySelectorAll('.continuous-chapter'),
+    ) as HTMLElement[]
+    return continuousSectionsCache
   }
 
   function scrollToContinuousChapter(index: number, smooth = true, progress?: number) {
@@ -379,6 +497,14 @@ export function useContinuousReading(
     continuousGeneration += 1
     previousAutoLoadArmed.value = false
     continuousChapters.value = []
+    if (continuousPruneTimer !== null) {
+      clearTimeout(continuousPruneTimer)
+      continuousPruneTimer = null
+    }
+    if (continuousPruneRetryTimer !== null) {
+      clearTimeout(continuousPruneRetryTimer)
+      continuousPruneRetryTimer = null
+    }
   }
 
   function armPreviousAutoLoad() {
@@ -393,6 +519,14 @@ export function useContinuousReading(
     if (continuousNextIndicatorTimer) {
       clearTimeout(continuousNextIndicatorTimer)
       continuousNextIndicatorTimer = null
+    }
+    if (continuousPruneTimer !== null) {
+      clearTimeout(continuousPruneTimer)
+      continuousPruneTimer = null
+    }
+    if (continuousPruneRetryTimer !== null) {
+      clearTimeout(continuousPruneRetryTimer)
+      continuousPruneRetryTimer = null
     }
   }
 
@@ -415,6 +549,7 @@ export function useContinuousReading(
     getContinuousSections,
     scrollToContinuousChapter,
     pruneReadChapters,
+    scheduleContinuousPrune,
     clearContinuousChapters,
     disposeContinuousReading,
   }

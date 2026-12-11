@@ -91,6 +91,8 @@ const READER_BACKGROUND_IMAGE_KEY = 'reader-background-image'
 /** 阅读页专属背景图: 与桌面背景图分开, 互不覆盖。 */
 const READER_PAGE_BACKGROUND_IMAGE_KEY = 'reader-page-background-image'
 const SERVER_PROGRESS_SCALE = 10000
+/** 书签章内位置的比例刻度：0..10000，与 Legado 书签及 `normalizeBookmarkPosition` 一致。 */
+const BOOKMARK_POSITION_SCALE = 10000
 // 目录自动检查: 打开书后台静默检查的节流间隔 / 读到末章再翻页触发的检查节流间隔
 const TOC_OPEN_CHECK_INTERVAL_MS = 30 * 60 * 1000
 export const TOC_END_CHECK_INTERVAL_MS = 60 * 1000
@@ -142,6 +144,8 @@ export interface ReadConfig {
   pageVerticalPadding: number
   readMethod: '上下滑动' | '左右翻页' | '上下滚动' | '上下滚动2'
   animateDuration: number
+  /** 向下翻页时页首重复上一页最后一行；连续阅读与单章纵向翻页生效。 */
+  keepPreviousPageLastLine: boolean
   /** 自动阅读滚动速度, 像素/秒。 */
   autoScrollSpeed: number
   clickAction: 'next' | 'auto' | 'none'
@@ -202,6 +206,7 @@ const defaultConfig: ReadConfig = {
   pageVerticalPadding: 24,
   readMethod: '上下滑动',
   animateDuration: 300,
+  keepPreviousPageLastLine: false,
   autoScrollSpeed: 30,
   clickAction: 'auto',
   // 两套默认都是「默认三分区」：老用户升级后手感不变。
@@ -304,6 +309,9 @@ function loadConfig(): ReadConfig {
               Math.max(0, Math.round(savedConfig.pageVerticalPadding)),
             )
           : defaultConfig.pageVerticalPadding,
+        keepPreviousPageLastLine: typeof savedConfig.keepPreviousPageLastLine === 'boolean'
+          ? savedConfig.keepPreviousPageLastLine
+          : defaultConfig.keepPreviousPageLastLine,
         autoScrollSpeed: typeof savedConfig.autoScrollSpeed === 'number' && savedConfig.autoScrollSpeed > 0
           ? Math.min(500, Math.max(2, Math.round(savedConfig.autoScrollSpeed)))
           : Math.min(500, Math.max(2, Math.round(legacyAutoScrollSpeed))),
@@ -1917,6 +1925,8 @@ export const useReaderStore = defineStore('reader', () => {
     applyRemoteProgress = true,
   ) {
     if (!book.value) return null
+    // 弹确认框期间可能已经换书，先把发起同步时的书固定下来。
+    const syncingBookUrl = book.value.bookUrl
     if (loading.value && !restoringLegadoProgress.value) return null
     if (expectedBookUrl && book.value.bookUrl !== expectedBookUrl) return null
     if (expectedBookLoadRequestId != null && expectedBookLoadRequestId !== bookLoadRequestId) return null
@@ -1953,6 +1963,22 @@ export const useReaderStore = defineStore('reader', () => {
     const targetIndex = remote.durChapterIndex
     if (targetIndex < 0 || targetIndex >= chapters.value.length) return result
     const title = chapters.value[targetIndex]?.title || remote.durChapterTitle || book.value.durChapterTitle
+
+    // 开启「同步前询问」时先让用户确认（对齐手机端「同步增强」：云端进度
+    // 超过当前进度会先询问）。取消则保留本地进度，也不上传覆盖云端。
+    if (appStore.legadoSyncPrompt) {
+      const chapterLabel = title ? `第 ${targetIndex + 1} 章「${title}」` : `第 ${targetIndex + 1} 章`
+      const confirmed = await appStore.confirmDialog(
+        `云端进度超过当前进度（${chapterLabel}），是否同步？`,
+        { title: '同步阅读进度' },
+      )
+      // 等确认期间可能换了书或重新发起了加载，旧的确认结果不能再套用。
+      if (book.value?.bookUrl !== syncingBookUrl) return result
+      if (expectedBookUrl && book.value?.bookUrl !== expectedBookUrl) return result
+      if (expectedBookLoadRequestId != null && expectedBookLoadRequestId !== bookLoadRequestId) return result
+      if (!confirmed) return result
+    }
+
     const remoteProgress = targetIndex === currentIndex.value
       ? Math.max(0, Math.min(1, remote.durChapterPos / plainContentLength))
       : 0
@@ -3998,6 +4024,11 @@ export const useReaderStore = defineStore('reader', () => {
   async function fetchChapterContent(index: number, forceRefresh = false, reportStage = false) {
     if (!book.value || !chapters.value[index]) return null
 
+    const chapter = chapters.value[index]
+    // 卷标题章不解析正文：合成地址不是章节页，跑正文脚本会抛「参数错误」。
+    // 必须在缓存判断之前短路 —— 卷章缓存的值就是空串，`get(...) || null` 会当失败。
+    if (chapter.isVolume && chapter.url.startsWith(chapter.title)) return ''
+
     // 命中已预加载内容 / 在途的预加载请求时都不会发请求，也就没有阶段可言。
     // 这两个提前返回必须发生在设置 stage **之前**：否则设了提示却走不到 finally，
     // 提示会永久卡在「正在获取章节…」。
@@ -4011,7 +4042,6 @@ export const useReaderStore = defineStore('reader', () => {
       if (pending) return pending
     }
 
-    const chapter = chapters.value[index]
     // 本次请求发起时的代次。换书/关闭预载会递增它, 迟到的响应据此放弃写缓存。
     const generation = chapterPreloadGeneration
 
@@ -4040,6 +4070,8 @@ export const useReaderStore = defineStore('reader', () => {
         // 正文里那行没有（`第六十七章 荒塔与绿铜` vs `第六十七章荒塔与绿铜`），
         // 后端按 `\s*` 匹配，与 legado 的「去除重复标题」一致。
         chapterTitle: chapter.title,
+        // 卷标题章标记：后端据此跳过正文规则。
+        isVolume: chapter.isVolume === true,
         refresh: forceRefresh ? 1 : 0,
         // 只有仍持有提示的那次加载才能更新阶段（并发加载时避免互相覆盖）
         onStage: reportStage && !localBook
@@ -4624,14 +4656,31 @@ export const useReaderStore = defineStore('reader', () => {
     } catch { /* ignore */ }
   }
 
-  async function addBookmark(pos: number = 0, snippet: string = '') {
+  /**
+   * 书签的章内位置按 Legado 的 0..10000 比例落库（与 `durChapterPos`、
+   * `normalizeBookmarkPosition` 同一套约定）。
+   *
+   * 不能直接存 `scrollTop`：它是像素，既带小数（翻页补间每帧写入的是插值，
+   * 高 DPI 下浏览器也按小数保存滚动偏移），又和读取方的比例约定对不上 ——
+   * 存像素时 Rust 侧 `chapter_pos: i32` 会因浮点反序列化失败拒掉整条书签
+   * （用户看到「加入书签失败」）；就算取整落库，打开书签也会按
+   * `像素 / 10000` 解码，落到章首附近或章尾。
+   */
+  function encodeBookmarkPosition(progress: number): number {
+    if (!Number.isFinite(progress)) return 0
+    return Math.round(Math.max(0, Math.min(1, progress)) * BOOKMARK_POSITION_SCALE)
+  }
+
+  async function addBookmark(snippet: string = '') {
     if (!book.value || !currentChapter.value) return
     const b: Bookmark = {
       bookName: book.value.name,
       bookAuthor: book.value.author,
       chapterIndex: currentIndex.value,
       chapterName: currentChapter.value.title,
-      chapterPos: pos,
+      // 进度由 handleScroll / syncHorizontalPageState 实时维护，三种阅读模式
+      // （纵向滚动、左右翻页、连续阅读）都覆盖；调用方不再各自传 scrollTop。
+      chapterPos: encodeBookmarkPosition(chapterScrollProgress.value),
       bookText: snippet
         || stripInvisibleMarkup(content.value).slice(0, 50).replace(/<[^>]+>/g, ''),
       time: Date.now(),

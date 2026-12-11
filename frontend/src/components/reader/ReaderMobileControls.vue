@@ -2,7 +2,7 @@
   <div
     class="mobile-controls"
     :class="{ mini }"
-    :style="{ '--popup-bg': theme.popup, '--font-color': theme.fontColor }"
+    :style="{ '--popup-bg': theme.popup, '--font-color': theme.fontColor, '--m-chrome-bg': chromeBackground }"
     @click.stop
     @touchstart.stop
     @touchmove.stop
@@ -10,15 +10,24 @@
   >
     <!-- Top Bar -->
     <Transition name="slide-down">
-      <div v-show="show" class="m-top-bar">
+      <div
+        v-show="show"
+        class="m-top-bar"
+        :class="{ 'with-background': hasBackground }"
+      >
         <!--
           迷你模式只保留上一章/下一章/目录(见下方 nav-row 与这里的目录项),
-          其余入口(首页/书架/书源/设置)与两侧悬浮钮都不渲染 —— 小窗里那些
+          其余入口(返回/书架/书源/设置)与两侧悬浮钮都不渲染 —— 小窗里那些
           入口既占地方又基本用不到。
         -->
-        <div v-if="!mini" class="m-top-item" @click="$emit('goHome')">
+        <div
+          v-if="!mini"
+          class="m-top-item"
+          :title="backLabel === '返回' ? '返回上一页' : `返回${backLabel}`"
+          @click="$emit('goBack')"
+        >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6" /></svg>
-          <span>首页</span>
+          <span>{{ backLabel }}</span>
         </div>
         <!--
           顶栏的「书架」位在书**未加入书架**时变成「加入书架」——
@@ -71,7 +80,7 @@
 
     <!-- Bottom Bar -->
     <Transition name="slide-up">
-      <div v-show="show" class="m-bottom-bar">
+      <div v-show="show" class="m-bottom-bar" :class="{ 'with-background': hasBackground }">
         <!-- 迷你模式下进度条与页码行没有空间, 只留章节导航。 -->
         <div v-if="!mini" class="progress-row">
           <!--
@@ -163,20 +172,20 @@
 
     <!-- Left Floating: 迷你模式隐藏, 这些入口在小窗里用不到。 -->
     <Transition v-if="!mini" name="fade">
-      <div v-show="show" class="m-float m-float-left">
-        <button class="m-btn" @click="$emit('bookmark')">
+      <div v-show="show" class="m-float m-float-left" :class="{ 'with-background': hasBackground }">
+        <button class="m-btn" title="书签与目录" aria-label="书签与目录" @click="$emit('bookmark')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg>
         </button>
-        <button class="m-btn" @click="$emit('search')">
+        <button class="m-btn" title="搜索本章" aria-label="搜索本章" @click="$emit('search')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg>
         </button>
-        <button class="m-btn" @click="$emit('info')">
+        <button class="m-btn" title="书籍详情" aria-label="书籍详情" @click="$emit('info')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" /></svg>
         </button>
-        <button class="m-btn" @click="$emit('scrollTop')">
+        <button class="m-btn" title="回到顶部" aria-label="回到顶部" @click="$emit('scrollTop')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
         </button>
-        <button class="m-btn" @click="$emit('scrollBottom')">
+        <button class="m-btn" title="跳到末尾" aria-label="跳到末尾" @click="$emit('scrollBottom')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M19 12l-7 7-7-7" /></svg>
         </button>
       </div>
@@ -184,19 +193,42 @@
 
     <!-- Right Floating: 同上, 迷你模式隐藏。 -->
     <Transition v-if="!mini" name="fade">
-      <div v-show="show" class="m-float m-float-right">
-        <button class="m-btn" :class="{ spinning: store.loading }" @click="store.refreshContent()">
+      <div v-show="show" class="m-float m-float-right" :class="{ 'with-background': hasBackground }">
+        <button
+          class="m-btn"
+          :class="{ spinning: store.loading }"
+          title="刷新本章内容"
+          aria-label="刷新本章内容"
+          @click="store.refreshContent()"
+        >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" /><path d="M16 16h5v5" /></svg>
         </button>
-        <button class="m-btn" :class="{ active: store.isAutoScrolling }" @click="store.toggleAutoReading()">
+        <button
+          class="m-btn"
+          :class="{ active: store.isAutoScrolling }"
+          :title="store.isAutoScrolling ? '停止自动阅读' : '自动阅读'"
+          :aria-label="store.isAutoScrolling ? '停止自动阅读' : '自动阅读'"
+          @click="store.toggleAutoReading()"
+        >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>
         </button>
-        <button class="m-btn" :class="{ active: isSpeaking }" @click="$emit('tts')">
+        <button
+          class="m-btn"
+          :class="{ active: isSpeaking }"
+          title="听书"
+          aria-label="听书"
+          @click="$emit('tts')"
+        >
           <svg v-if="!isSpeaking" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg>
           <svg v-else-if="isPaused" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 3 14 9-14 9V3z" /></svg>
           <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16" /><rect x="14" y="4" width="4" height="16" /></svg>
         </button>
-        <button class="m-btn" @click="store.toggleNight()">
+        <button
+          class="m-btn"
+          :title="store.isNight ? '切换日间模式' : '切换夜间模式'"
+          :aria-label="store.isNight ? '切换日间模式' : '切换夜间模式'"
+          @click="store.toggleNight()"
+        >
           <svg v-if="!store.isNight" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg>
           <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>
         </button>
@@ -220,9 +252,8 @@ import {
 
 const store = useReaderStore()
 const appStore = useAppStore()
-/** 用 currentTheme 而非 chromeTheme: 后者在「有背景图」时会把 popup 调成 84%
- *  半透明(那是给浮层用的), 工具栏再用它就会与标题栏出现两套材质、叠出分层。
- *  工具栏要的是不透明的主题底色, 保证文字始终清晰。 */
+/** currentTheme 只提供文字色和 popup 兜底色；控件实际底色由 chromeBackground
+ *  按阅读页 readerTheme/背景图状态决定，不能再直接铺 popup。 */
 const theme = computed(() => store.currentTheme)
 
 /** 底部栏的章节位置提示, 取代原来写死的"第 1/1 页"。 */
@@ -269,10 +300,30 @@ const props = defineProps<{
   canAddToShelf?: boolean
   /** 正在加入书架：按钮置灰防重复点击。 */
   addingToShelf?: boolean
+  /** 阅读页是否铺了背景图：顶栏、底栏和两侧悬浮钮据此决定融进正文底色还是上玻璃。 */
+  hasBackground?: boolean
+  /** 顶栏「返回」按钮的文案：跟随进入阅读页前所在页面（书海/首页/最近…）。 */
+  backLabel: string
 }>()
 
+/** 阅读页所有呼出控件（顶栏、底栏、两侧悬浮钮）共用的底色。
+ *
+ *  不能再用 preset 的 popup：琥珀主题 popup #faf0e4 比正文底板 body #f5e6ce
+ *  浅一档，顶栏、底栏和每个圆形按钮都会在正文上浮出一块块浅色补丁。
+ *  无背景图时统一用 readerTheme.body，控件靠细线/阴影浮起来；有背景图时
+ *  统一用半透明主题色玻璃，避免把图切成一条条实色块。 */
+const chromeBackground = computed(() => {
+  // 抽屉打开时标题栏会切到 reader-panel 的实色 popup；所有控件跟着用同色，
+  // 否则抽屉边缘又会露出另一条底色。
+  if (store.activePanel) return store.readerTheme.popup
+  if (props.hasBackground) {
+    return `color-mix(in srgb, ${store.readerTheme.popup} 56%, transparent)`
+  }
+  return store.readerTheme.body
+})
+
 const emit = defineEmits<{
-  goHome: []
+  goBack: []
   scrollTop: []
   scrollBottom: []
   prev: []
@@ -367,9 +418,13 @@ watch(() => props.show, (visible) => {
   /* 64px: 比原来的 56px 高一档, 让 13px 文字与 18px 图标上下更舒展, 点击目标也
    * 更宽裕。竖向留白由 flex 居中 + 上下 8px padding 自动分配, 无需另调。 */
   min-height: 64px;
-  /* 不透明实色: 工具栏要始终看得清。与标题栏同取主题 popup 色, 两者拼成
-   * 顶部一条完整的栏, 中间不留色差。 */
-  background: var(--popup-bg);
+  /* 底色由 .mobile-controls 的 --m-chrome-bg 提供：无背景图时用
+   * readerTheme.body，和正文底板完全同色；有背景图时改用半透明主题色玻璃，
+   * 避免切断图片。var(--popup-bg) 只作为极端情况下（变量未注入）的兜底。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  /* 顶栏和标题栏同色之后，用一条极细的分割线让工具栏从正文里"浮"出来，
+   * 不再靠 body/popup 的色差硬切。 */
+  border-bottom: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -384,6 +439,18 @@ watch(() => props.show, (visible) => {
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   pointer-events: auto;
+}
+
+.m-top-bar.with-background,
+.m-bottom-bar.with-background {
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  backdrop-filter: blur(16px) saturate(130%);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+  border-bottom-color: color-mix(in srgb, var(--font-color) 18%, transparent);
+}
+
+.m-bottom-bar.with-background {
+  border-top-color: color-mix(in srgb, var(--font-color) 18%, transparent);
 }
 
 .m-top-item {
@@ -428,8 +495,10 @@ watch(() => props.show, (visible) => {
   left: 0;
   right: 0;
   padding: 16px calc(16px + var(--safe-area-right)) calc(16px + var(--safe-area-bottom)) calc(16px + var(--safe-area-left));
-  /* 与顶栏一致的实色。 */
-  background: var(--popup-bg);
+  /* 和顶栏同源：无图时 readerTheme.body，有图时同一层玻璃。
+   * 底部不再盖一条 popup 浅色带，改用上边框 + 阴影和正文分层。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  border-top: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   z-index: 20;
   box-shadow: 0 -2px 10px rgba(0,0,0,0.05);
   color: var(--font-color);
@@ -673,13 +742,15 @@ watch(() => props.show, (visible) => {
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  background: var(--popup-bg);
-  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+  /* 与顶/底栏同源：无图时融进正文 body，有图时同一层玻璃。
+   * 不再用 popup 实色，否则每个圆钮都会在正文上浮出一块浅色补丁。 */
+  background: var(--m-chrome-bg, var(--popup-bg));
+  box-shadow: 0 2px 8px rgba(0,0,0,0.08);
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--font-color);
-  border: 1px solid rgba(0,0,0,0.05);
+  border: 1px solid color-mix(in srgb, var(--font-color) 10%, transparent);
   opacity: 0.8;
   cursor: pointer;
 }
@@ -687,6 +758,14 @@ watch(() => props.show, (visible) => {
 .m-btn svg { width: 18px; height: 18px; }
 .m-btn.active { color: var(--color-primary, #c97f3a); opacity: 1; }
 .m-btn.spinning svg { animation: spin 1s linear infinite; }
+
+/* 有背景图时圆形按钮和顶/底栏一样上玻璃，避免一排实色圆片把图钉出补丁。 */
+.m-float.with-background .m-btn {
+  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  backdrop-filter: blur(16px) saturate(130%);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+  border-color: color-mix(in srgb, var(--font-color) 18%, transparent);
+}
 
 .slide-down-enter-active, .slide-down-leave-active { transition: transform 0.3s ease; }
 .slide-down-enter-from, .slide-down-leave-to { transform: translateY(-100%); }

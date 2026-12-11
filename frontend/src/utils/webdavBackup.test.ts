@@ -370,6 +370,45 @@ describe('compatible backup archives', () => {
     expect(result.payload.localState).toEqual({})
   })
 
+  it('drops phone-local cover paths when restoring a Legado archive', () => {
+    // 手机端自定义封面存的是本地文件路径, 桌面端取不到; 留着会让书架卡片
+    // 永远停在书名兜底图, 而且优先级高于「刷新信息」找回的书源封面。
+    const result = parseCompatibleBackupArchive({
+      'bookshelf.json': JSON.stringify([
+        {
+          name: '有自定义封面',
+          author: '作者',
+          bookUrl: 'https://example.test/a',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/rule.jpg',
+          customCoverUrl: '/storage/emulated/0/Android/data/io.legado.app/cache/cover/a.jpg',
+        },
+        {
+          name: '用默认封面',
+          author: '作者',
+          bookUrl: 'https://example.test/b',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/b.jpg',
+          customCoverUrl: 'use_default_cover',
+        },
+        {
+          name: '保留网络封面',
+          author: '作者',
+          bookUrl: 'https://example.test/c',
+          origin: 'https://source.test',
+          coverUrl: 'https://img.example/c.jpg',
+          customCoverUrl: 'https://img.example/custom.jpg',
+        },
+      ]),
+    })
+
+    const [custom, defaultCover, remote] = result.payload.bookshelf.books
+    expect(custom?.customCoverUrl).toBeUndefined()
+    expect(custom?.coverUrl).toBe('https://img.example/rule.jpg')
+    expect(defaultCover?.customCoverUrl).toBeUndefined()
+    expect(remote?.customCoverUrl).toBe('https://img.example/custom.jpg')
+  })
+
   it('prefers the embedded reader backup when it is available', () => {
     const payload = createPayload()
     const result = parseCompatibleBackupArchive({
@@ -667,6 +706,137 @@ describe('backup payload v2', () => {
       expect(importReadingStats).toHaveBeenCalledWith(expect.objectContaining({
         daily: [{ date: '2026-08-11', seconds: 90, characters: 12 }],
       }))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('skips local book records whose content is not in the backup', async () => {
+    // 本地书正文不进备份: 备份里只有元数据的本地书不能写回书架 —— 写回去就是
+    // 一本点开必报错的书。手机端读同一份 bookshelf.json 时本来也看不到它们。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+
+      const report = await restoreWebdavBackup(createPayload())
+
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written.some((book) => book.bookUrl === 'local-txt:test')).toBe(false)
+      expect(report.skippedLocalBooks).toBe(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps local books already on this machine instead of deleting their records or files', async () => {
+    // 恢复是整表覆盖，但本地书正文不在备份里: 已经在本机、文件还在的本地书
+    // 要合并回书架；deleteBooks 会连带删 local_books/<id> 下的正文文件，
+    // 所以清理阶段不能把本地书交给它。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.getBookshelf).mockResolvedValueOnce([
+        { name: '本机本地书', author: '', bookUrl: 'local-txt:keep', origin: 'local-txt' },
+      ] as never)
+      vi.mocked(shelf.deleteBooks).mockClear()
+      vi.mocked(shelf.saveBooks).mockClear()
+
+      await restoreWebdavBackup(createPayload())
+
+      expect(shelf.deleteBooks).not.toHaveBeenCalled()
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written).toEqual(expect.arrayContaining([
+        expect.objectContaining({ bookUrl: 'local-txt:keep', origin: 'local-txt' }),
+      ]))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('restores v1 local book files together with their shelf records', async () => {
+    // v1 备份带本地书正文: 内容落盘后记录可以写回书架，属于同一批数据。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+      const payload = createPayload()
+      payload.localBooks = [{ id: 'with-content', files: [{ path: 'book.txt', base64: 'dGVzdA==' }] }]
+      payload.bookshelf.books = [
+        { name: '本地书', author: '', bookUrl: 'local-txt:with-content', origin: 'local-txt' },
+      ] as never
+
+      const report = await restoreWebdavBackup(payload)
+
+      expect(importLocalBooks).toHaveBeenCalledWith(payload.localBooks)
+      expect(report.skippedLocalBooks).toBe(0)
+      const written = vi.mocked(shelf.saveBooks).mock.calls[0]?.[0] ?? []
+      expect(written).toEqual(expect.arrayContaining([
+        expect.objectContaining({ bookUrl: 'local-txt:with-content' }),
+      ]))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the shelf even when the backup contains no books', async () => {
+    // 空备份也要整表写入空列表, 否则恢复前保留下来的本地书记录会变成孤儿。
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const shelf = await import('../api/bookshelf')
+      vi.mocked(shelf.saveBooks).mockClear()
+      const payload = createPayload()
+      payload.bookshelf.books = []
+
+      await restoreWebdavBackup(payload)
+
+      expect(shelf.saveBooks).toHaveBeenCalledWith([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+
+  it('reports invalid local books removed by the post-restore prune', async () => {
+    const store: Record<string, string> = {}
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store[key] ?? null,
+      setItem: (key: string, value: string) => { store[key] = value },
+      removeItem: (key: string) => { delete store[key] },
+    })
+    try {
+      const { invokeEnvelope } = await import('../api/invoke')
+      vi.mocked(invokeEnvelope)
+        .mockResolvedValueOnce({ migrated: false } as never)
+        .mockResolvedValueOnce({
+          removed: [{ name: '旧本地书', bookUrl: 'local-txt:old' }],
+        } as never)
+
+      const report = await restoreWebdavBackup(createPayload())
+
+      expect(report.removedLocalBooks).toEqual([
+        { name: '旧本地书', bookUrl: 'local-txt:old' },
+      ])
     } finally {
       vi.unstubAllGlobals()
     }

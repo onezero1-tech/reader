@@ -99,6 +99,7 @@ pub fn build(state: AppState, _options: WebOptions, static_source: Option<Static
             get(get_shelf_book_with_cache_info),
         )
         .route("/reader3/getBookInfo", post(get_book_info))
+        .route("/reader3/refreshBookInfo", post(refresh_book_info))
         .route("/reader3/getChapterList", post(get_chapter_list))
         .route("/reader3/getBookContent", post(get_book_content))
         .route("/reader3/saveBook", post(save_book))
@@ -152,6 +153,7 @@ pub fn build(state: AppState, _options: WebOptions, static_source: Option<Static
         .route("/cover", get(cover))
         .route("/img", get(img))
         .route("/media", get(media))
+        .route("/chapterImage", get(chapter_image))
         .route("/pdf", get(pdf))
         .route("/epub", get(epub))
         .route("/files", get(files))
@@ -245,6 +247,14 @@ async fn get_book_info(
     Json(req): Json<book_cmd::BookInfoRequest>,
 ) -> Response {
     envelope(book_cmd::get_book_info_core(&state, req).await)
+}
+
+/// 刷新书籍详情并写回书架（桌面详情页「刷新信息」按钮的同一条路径）。
+async fn refresh_book_info(
+    State(state): State<AppState>,
+    Json(req): Json<book_cmd::BookInfoRequest>,
+) -> Response {
+    envelope(book_cmd::refresh_book_info_core(&state, req).await)
 }
 
 async fn get_chapter_list(
@@ -625,6 +635,12 @@ async fn media(
     // 不能截断(浏览器原生 <video> 拉流必带 Range, 走有界切片分支)。
     from_tauri_response(
         crate::api::protocol::media_route(&state, &query_string(&uri), range, false).await,
+    )
+}
+
+async fn chapter_image(State(state): State<AppState>, uri: Uri) -> Response {
+    from_tauri_response(
+        crate::api::protocol::chapter_image_route(&state, &query_string(&uri)).await,
     )
 }
 

@@ -48,10 +48,10 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::book::search_book_multi,
         commands::book::explore_book,
         commands::book::get_book_info,
+        commands::book::refresh_book_info,
         commands::book::get_chapter_list,
         commands::book::get_book_content,
         commands::book::delete_book_cache,
-        commands::book::clear_search_cover_cache,
         commands::book::get_cached_chapter_urls,
         commands::book::get_chapter_word_counts,
         commands::book::get_bookshelf,
@@ -83,6 +83,7 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         commands::book::save_txt_toc_rule,
         commands::book::delete_txt_toc_rule,
         commands::book::rebuild_local_txt_tocs,
+        commands::book::prune_missing_local_books,
         commands::export::export_books_sse,
         commands::http_tts::get_http_tts_list,
         commands::http_tts::save_http_tts_list,
@@ -206,5 +207,8 @@ pub fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync + '
         // `generate_handler!` 的闭包里追加命令。
         crate::server::control::get_web_status,
         crate::server::control::apply_web_settings,
+        // MCP 书源调试服务。同上, 在库侧注册。
+        crate::mcp::control::get_mcp_status,
+        crate::mcp::control::apply_mcp_settings,
     ]
 }

@@ -1,5 +1,6 @@
 import { assetUrl } from '../api/scheme'
 import { readSourceLiteral } from './sourceLiteral'
+import { readerOrigin } from '../api/scheme'
 
 /**
  * legado `img` 的 `,{json}` 参数协议。
@@ -212,5 +213,24 @@ export function processSourceImageOptions(root: HTMLElement, source?: string) {
     if (parsed.width) {
       image.style.width = parsed.width
     }
+  })
+}
+
+/** 远端图片改走图片代理，补上书源请求头与章节页 Referer；`data:` 图片不动。 */
+export function rewriteSourceImageUrls(
+  root: HTMLElement,
+  sourceUrl: string,
+  chapterUrl: string,
+) {
+  if (!sourceUrl) return
+  root.querySelectorAll('img').forEach((image) => {
+    const src = image.getAttribute('src') || ''
+    if (!/^https?:\/\//i.test(src)) return
+    const query = new URLSearchParams({
+      path: src,
+      source: sourceUrl,
+      chapter: chapterUrl,
+    })
+    image.setAttribute('src', `${readerOrigin}/chapterImage?${query.toString()}`)
   })
 }

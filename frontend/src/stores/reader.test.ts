@@ -11,6 +11,7 @@ import {
   type ContentLoadStage,
 } from '../api/bookshelf'
 import { syncLegadoBookProgress, uploadLegadoBookProgress } from '../api/webdav'
+import { getBookmarks, saveBookmark } from '../api/bookmark'
 import { requestOpenAISpeechAudio } from '../utils/openaiSpeech'
 
 vi.mock('../api/bookshelf', () => ({
@@ -106,6 +107,7 @@ describe('reader local txt chapters', () => {
       chapterUrl: 'local-txt:abc123#0',
       bookSourceUrl: 'local-txt',
       chapterTitle: '第一章',
+      isVolume: false,
       refresh: 0,
     })
   })
@@ -128,6 +130,33 @@ describe('reader local txt chapters', () => {
     // 卷标题章正文天然为空，必须原样返回空串交给渲染层画标题页，
     // 而不是抛「书源正文解析为空」（issue #33）。
     await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
+  })
+
+  it('does not run the content rule for a synthetic volume chapter url', async () => {
+    // 番茄这类书源把卷名的 url 留空，目录解析会拼出「标题 + 序号」的合成地址。
+    // 拿它去请求会跑正文脚本并抛「参数错误」（线上报错就是
+    // `bad request: 参数错误 at <anonymous> (eval_script:2:155)`）。
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setOnlineStatus(true)
+    readerStore.book = {
+      name: '神通者',
+      author: '天蚕土豆',
+      origin: 'https://fanqienovel.com',
+      bookUrl: 'https://fanqienovel.com/page/7665193065501445145',
+    }
+    readerStore.chapters = [
+      { title: '第一卷：默认', url: '第一卷：默认0', index: 0, isVolume: true },
+      {
+        title: '第0章 新书感言',
+        url: 'https://fanqienovel.com/page/7665193065501445145#7665231561104556569',
+        index: 1,
+      },
+    ]
+
+    await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
+    // 合成地址不是章节页：一次请求都不该发。
+    expect(getBookContent).not.toHaveBeenCalled()
   })
 
   it('allows an empty non-volume local txt chapter', async () => {
@@ -265,6 +294,7 @@ describe('reader local txt chapters', () => {
       chapterUrl: 'chapter-1',
       bookSourceUrl: 'test-source',
       chapterTitle: '第二章',
+      isVolume: false,
       refresh: 0,
     })
   })
@@ -1044,6 +1074,106 @@ describe('reader local txt chapters', () => {
     )
   })
 
+  it('asks before applying newer Legado progress when prompt sync is enabled', async () => {
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setLegadoSyncPrompt(true)
+    appStore.setOnlineStatus(true)
+    appStore.setLegadoWebdavConfig({
+      url: 'https://dav.example.test/',
+      account: 'reader',
+      password: 'secret',
+      directory: 'legado',
+    })
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+      durChapterIndex: 0,
+      durChapterPos: 0,
+    }
+    readerStore.chapters = [
+      { title: '第一章', url: 'chapter-0', index: 0 },
+      { title: '第二章', url: 'chapter-1', index: 1 },
+    ]
+    readerStore.content = '旧章节正文'
+    vi.mocked(syncLegadoBookProgress).mockResolvedValue({
+      configured: true,
+      uploaded: false,
+      remote: {
+        name: '测试书籍',
+        author: '测试作者',
+        durChapterIndex: 1,
+        durChapterPos: 4,
+        durChapterTime: 123456,
+        durChapterTitle: '第二章',
+      },
+    })
+    vi.mocked(getBookContent).mockResolvedValue('12345678')
+
+    const restoreTask = readerStore.restoreCurrentBookProgressFromLegado()
+    await vi.waitFor(() => {
+      expect(appStore.confirmState?.message).toContain('云端进度超过当前进度')
+      expect(appStore.confirmState?.message).toContain('第二章')
+    })
+    appStore.resolveConfirm(false)
+    await restoreTask
+
+    // 用户取消后保持本地进度，也不产生「已读取」提示。
+    expect(readerStore.currentIndex).toBe(0)
+    expect(readerStore.chapterScrollProgress).toBe(0)
+  })
+
+  it('applies newer Legado progress after the user confirms the prompt', async () => {
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setLegadoSyncPrompt(true)
+    appStore.setOnlineStatus(true)
+    appStore.setLegadoWebdavConfig({
+      url: 'https://dav.example.test/',
+      account: 'reader',
+      password: 'secret',
+      directory: 'legado',
+    })
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+      durChapterIndex: 0,
+      durChapterPos: 0,
+    }
+    readerStore.chapters = [
+      { title: '第一章', url: 'chapter-0', index: 0 },
+      { title: '第二章', url: 'chapter-1', index: 1 },
+    ]
+    readerStore.content = '旧章节正文'
+    vi.mocked(syncLegadoBookProgress).mockResolvedValue({
+      configured: true,
+      uploaded: false,
+      remote: {
+        name: '测试书籍',
+        author: '测试作者',
+        durChapterIndex: 1,
+        durChapterPos: 4,
+        durChapterTime: 123456,
+        durChapterTitle: '第二章',
+      },
+    })
+    vi.mocked(getBookContent).mockResolvedValue('12345678')
+
+    const restoreTask = readerStore.restoreCurrentBookProgressFromLegado()
+    await vi.waitFor(() => {
+      expect(appStore.confirmState).not.toBeNull()
+    })
+    appStore.resolveConfirm(true)
+    await restoreTask
+
+    expect(readerStore.currentIndex).toBe(1)
+    expect(readerStore.chapterScrollProgress).toBe(0.5)
+  })
+
   it('converts remote character position before exposing the target chapter', async () => {
     const appStore = useAppStore()
     const readerStore = useReaderStore()
@@ -1536,6 +1666,7 @@ describe('reader in-place chapter refresh', () => {
       chapterUrl: 'chapter-8',
       bookSourceUrl: 'test-source',
       chapterTitle: '第9章',
+      isVolume: false,
       refresh: 1,
       onStage: expect.any(Function),
     })
@@ -1745,6 +1876,27 @@ describe('reader hotkeys', () => {
     expect(readerStore.hotkeyBindings.ArrowUp).toEqual(['prevPage'])
     expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
     expect(readerStore.hotkeyBindings.F11).toEqual(['fullscreen'])
+  })
+
+  it('locks Esc to 返回 while still letting 返回 live on another key', () => {
+    const readerStore = useReaderStore()
+
+    // Esc 本身不可改: 换动作、解绑都会被拉回固定值。
+    readerStore.setHotkeyBinding('Escape', ['catalog'])
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('Escape', 'back')
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    // 「返回」是普通功能, 仍可额外绑到别的键, 也可以再摘掉。
+    readerStore.bindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual([])
+
+    // 固定键没被真正改动, 摘掉自建键后应回到完全默认。
+    expect(readerStore.hotkeysAreDefault).toBe(true)
   })
 })
 
@@ -2513,5 +2665,74 @@ describe('reader catalog order（正序/逆序）', () => {
       durChapterTime: 1_700_000_000_000,
     })
     expect(readerStore.catalogOrder).toBe('asc')
+  })
+})
+
+describe('reader bookmark position', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key: string) => storage.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      removeItem: vi.fn((key: string) => storage.delete(key)),
+      clear: vi.fn(() => storage.clear()),
+    })
+    vi.stubGlobal('window', {
+      setTimeout: (handler: () => void, ms?: number) => setTimeout(handler, ms),
+      clearTimeout: (id: number) => clearTimeout(id),
+    })
+    vi.mocked(saveBookmark).mockReset()
+    vi.mocked(saveBookmark).mockResolvedValue('')
+    vi.mocked(getBookmarks).mockReset()
+    vi.mocked(getBookmarks).mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('stores the bookmark position as a 0..10000 ratio instead of a pixel offset', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.42345)
+
+    // 落库位置必须是 0..10000 的整数比例：像素既会带小数（i32 反序列化失败，
+    // 用户看到「加入书签失败」），打开书签时也会被当成 `像素 / 10000` 而跳偏。
+    await readerStore.addBookmark()
+
+    expect(vi.mocked(saveBookmark)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 4235,
+      chapterIndex: 0,
+      chapterName: '第一章',
+    })
+  })
+
+  it('keeps the selected text when a selection bookmark is added', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.5)
+
+    await readerStore.addBookmark('选中的句子')
+
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 5000,
+      bookText: '选中的句子',
+    })
   })
 })

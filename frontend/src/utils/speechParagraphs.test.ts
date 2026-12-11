@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isDuplicateTitleText, normalizeSpeechTitle, pickSpeechBlocks, SPEECH_BLOCK_SELECTOR, SPEECH_BLOCK_TAGS, withChapterTitleText, type SpeechBlockLike } from './speechParagraphs'
+import { isDuplicateTitleText, normalizeSpeechBlockText, normalizeSpeechTitle, pickSpeechBlocks, SPEECH_BLOCK_SELECTOR, SPEECH_BLOCK_TAGS, withChapterTitleText, type SpeechBlockLike } from './speechParagraphs'
 import { splitChapterContentIntoParagraphs } from './chapterSpeechText'
 
 /** 测试桩：只实现 pickSpeechBlocks 用到的三件事，不依赖 DOM 环境。 */
@@ -14,6 +14,23 @@ function block(
     querySelector: () => (children.length ? children[0] : null),
   }
 }
+
+describe('normalizeSpeechBlockText 朗读文本清洗', () => {
+  it('剥掉转义后残留的图片标签与 @onclick 动作串', () => {
+    const text = '正文<img src="bubble.png">后续@onclick:openBubble(1)'
+
+    expect(normalizeSpeechBlockText(text)).toBe('正文后续')
+  })
+
+  it('把 <br>/<p> 等标签归一成空格，不念标签名', () => {
+    expect(normalizeSpeechBlockText('第一行<br>第二行</p>第三行'))
+      .toBe('第一行 第二行 第三行')
+  })
+
+  it('保留正文里正常的比较符号', () => {
+    expect(normalizeSpeechBlockText('当 3<5 时')).toBe('当 3<5 时')
+  })
+})
 
 describe('pickSpeechBlocks 块级取段', () => {
   it('跳过还有段落子块的容器，只保留最内层段落', () => {
@@ -96,6 +113,29 @@ describe('字符串切段与 DOM 块级规则一致', () => {
   it('只有 p 与 div 混合时按 DOM 顺序逐段切', () => {
     const html = '<p>唯一的 p</p><div>div 第一段</div><div>div 第二段</div>'
     expect(splitChapterContentIntoParagraphs(html)).toEqual(['唯一的 p', 'div 第一段', 'div 第二段'])
+  })
+
+  it('br 是段落边界，与 DOM 拆分后的 <p> 数量一致', () => {
+    // DOM 会拆已有 `<p>` 内的 `<br>`，字符串路径必须同样切。
+    const html = '<p>甲<br>乙</p><p>丙</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['甲', '乙', '丙'])
+  })
+
+  it('pre 内部换行不额外切段', () => {
+    const html = '<pre>第一行\n第二行</pre><p>后一段</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['第一行 第二行', '后一段'])
+  })
+
+  it('连续重复段落按 DOM 规则去重', () => {
+    const html = '<p>轰！</p><p>轰！</p><p>后续段落</p>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['轰！', '后续段落'])
+  })
+
+  it('容器里的直接文字与 DOM 一样不单独成段', () => {
+    // 外层 div 有 p 子块，DOM pickSpeechBlocks 会跳过外层容器；
+    // 只有 p 会进入朗读队列。
+    const html = '<div>开头<p>段落</p>结尾</div>'
+    expect(splitChapterContentIntoParagraphs(html)).toEqual(['段落'])
   })
 })
 describe('章节标题作为第 0 段', () => {

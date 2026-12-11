@@ -21,6 +21,12 @@ export function isJsExploreUrl(rule?: string | null): boolean {
   return trimmed.startsWith('@js:') || trimmed.startsWith('<js>')
 }
 
+/**
+ * 分类项切分：部分书源用 `&&&` 分隔，`&{2,}` 可整段吃掉连续 `&`，
+ * 与后端 `parse_explore_kinds` 保持一致。
+ */
+const CATEGORY_SPLIT_RE = /&{2,}|\r?\n|<br\s*\/?>/i
+
 export function parseExploreCategories(rule?: string | null): ExploreCategory[] {
   const trimmedRule = rule?.trim()
   if (!trimmedRule) return []
@@ -44,7 +50,7 @@ export function parseExploreCategories(rule?: string | null): ExploreCategory[] 
         if (Array.isArray(parsed)) {
           return parsed
             .map((item) => ({
-              title: String(item?.title || '').trim(),
+              title: String(item?.title ?? item?.name ?? '').trim(),
               url: String(item?.url || '').trim(),
             }))
             .filter((item) => item.title)
@@ -56,7 +62,7 @@ export function parseExploreCategories(rule?: string | null): ExploreCategory[] 
   }
 
   return trimmedRule
-    .split(/\n|<br>/i)
+    .split(CATEGORY_SPLIT_RE)
     .map((line) => line.trim())
     .filter(Boolean)
     .flatMap((line) => {

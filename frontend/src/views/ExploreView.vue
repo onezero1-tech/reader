@@ -204,7 +204,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useExploreStore } from '../stores/explore'
 import { useReaderStore } from '../stores/reader'
 import { saveBook } from '../api/bookshelf'
@@ -221,7 +221,6 @@ import { exploreKindLabel, exploreKindType, type ExploreKind } from '../api/expl
 import { shelfMatchKey } from '../utils/searchRank'
 import { isBookOnShelf } from '../utils/bookEdit'
 import { useBookshelfStore } from '../stores/bookshelf'
-import { createCoverCacheSession } from '../utils/coverCacheSession'
 
 const store = useExploreStore()
 const readerStore = useReaderStore()
@@ -233,7 +232,6 @@ const scrollContainer = ref<HTMLElement>()
 const openingBookUrl = ref('')
 const selectedBook = ref<Book | SearchBook | null>(null)
 const showDetail = ref(false)
-const coverCacheSession = createCoverCacheSession()
 
 /** 文本框输入防抖计时器（key 为控件标题）。 */
 const textTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -273,18 +271,44 @@ onMounted(async () => {
   // 书架为空时「已加入」标记与 join 判重全都失效(见 shelfBookUrls 注释),
   // 所以本页必须自己保证书架数据到手; 失败不阻断发现页浏览。
   void shelfStore.fetchBooks().catch(() => undefined)
+
+  // 从阅读页返回：那一屏数据还在就原地续看，不要重新拉第一页。
+  const returnScrollTop = store.takeReaderReturn()
+  if (returnScrollTop !== null && store.resumeAfterReader()) {
+    await nextTick()
+    restoreScrollTop(returnScrollTop)
+    handleScroll()
+    return
+  }
   await store.init()
 })
 
+/** 进阅读页前记下列表位置；跳其它页面仍按原逻辑重新加载。 */
+onBeforeRouteLeave((to) => {
+  if (to.name === 'reader') {
+    store.markReaderReturn(scrollContainer.value?.scrollTop ?? 0)
+  }
+})
+
+/** 把列表滚回离开时的位置；下一帧再落一次，等高度稳定。 */
+function restoreScrollTop(top: number): void {
+  const el = scrollContainer.value
+  if (!el) return
+  const apply = () => {
+    el.scrollTop = top
+  }
+  apply()
+  window.requestAnimationFrame(apply)
+}
+
 // 离开发现页时清掉未触发的输入防抖，避免计时器在别的路由里补齐执行。
+// 封面缓存不在这里释放，统一由后端启动时按容量回收。
 onBeforeUnmount(clearTextTimers)
-onBeforeUnmount(() => coverCacheSession.release(shelfStore.books))
 onBeforeUnmount(() => { autoFillPages = 0 })
 
 watch(
   () => store.books.length,
   async () => {
-    coverCacheSession.collect(store.books)
     // 首屏若只有少量卡片，可能尚未出现可滚动距离，scroll 事件不会触发。
     // 每次列表增长后复核一次触底状态；fetchMore 自带 loading/hasMore 锁，
     // 不会并发拉取。若内容确实不足一屏，需要继续补页直到出现滚动空间。
@@ -301,7 +325,6 @@ function onSourceChange(url: string) {
   // 切源时丢弃未触发的输入防抖: 它们的 action 属于上一个源，落定后会被
   // runAction 打到新源上（旧 kind 对新源无意义）。
   clearTextTimers()
-  coverCacheSession.release(shelfStore.books)
   void store.setSource(url)
 }
 
@@ -328,7 +351,6 @@ function handleUserScroll() {
 }
 
 function handleCategoryClick(category: ExploreKind) {
-  coverCacheSession.release(shelfStore.books)
   void store.setCategory(category.url ?? '')
 }
 

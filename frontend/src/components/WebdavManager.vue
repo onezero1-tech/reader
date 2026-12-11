@@ -80,6 +80,22 @@
                   @click="appStore.setLegadoSyncEnabled(!appStore.legadoSyncEnabled)"
                 ><span></span></button>
               </div>
+              <div class="sync-progress-toggle prompt-toggle">
+                <div class="setting-switch-copy">
+                  <span>同步前询问</span>
+                  <small>{{ appStore.legadoSyncPrompt ? '云端进度超过当前进度时先询问是否同步' : '直接采用云端进度，不询问' }}</small>
+                </div>
+                <button
+                  class="switch-control"
+                  :class="{ on: appStore.legadoSyncPrompt }"
+                  type="button"
+                  role="switch"
+                  :aria-checked="appStore.legadoSyncPrompt"
+                  aria-label="同步前询问"
+                  :disabled="!appStore.legadoSyncEnabled"
+                  @click="appStore.setLegadoSyncPrompt(!appStore.legadoSyncPrompt)"
+                ><span></span></button>
+              </div>
               <div v-if="remoteError" class="notice error remote-error">{{ remoteError }}</div>
               <div v-if="remoteLoading" class="empty-state compact-empty">正在读取网盘备份...</div>
               <div v-else-if="remoteConfigured && remoteBackups.length === 0" class="empty-state compact-empty">网盘中暂无备份文件</div>
@@ -240,6 +256,7 @@ import {
   parseWebdavBackup,
   restoreWebdavBackup,
   type RestorePhase,
+  type RestoreReport,
   type SkippedEntryReport,
 } from '../utils/webdavBackup'
 
@@ -406,8 +423,9 @@ async function restoreRemoteBackup(entry: LegadoWebdavBackupEntry) {
     if (warning && !(await appStore.confirmDialog(warning, { title: '数据将被清空', danger: true }))) {
       return
     }
-    await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
+    const restored = await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
     const skipMessage = formatSkipReport(result.skipped, result.skippedLocalBooks)
+      + formatRestoreReport(restored)
     appStore.showToast(
       `恢复完成${skipMessage}，正在刷新页面`,
       result.skipped.length ? 'warning' : 'success',
@@ -459,6 +477,18 @@ function formatSkipReport(skipped: SkippedEntryReport[], skippedLocalBooks: numb
     parts.push(`${skippedLocalBooks} 本仅含安卓路径的本地书籍`)
   }
   return parts.length ? `，已跳过 ${parts.join('、')}` : ''
+}
+
+/** 恢复时本地书的处理结果：正文不在备份中而未写回的数量，以及被移除的失效条目。 */
+function formatRestoreReport(report: RestoreReport) {
+  const parts: string[] = []
+  if (report.skippedLocalBooks > 0) {
+    parts.push(`${report.skippedLocalBooks} 本本地书正文不在备份中，未写回书架`)
+  }
+  if (report.removedLocalBooks.length > 0) {
+    parts.push(`已移除 ${report.removedLocalBooks.length} 本失效本地书`)
+  }
+  return parts.length ? `，${parts.join('；')}` : ''
 }
 
 /**
@@ -679,8 +709,9 @@ async function restoreBackup(entry: EntryRow) {
       working.value = false
       return
     }
-    await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
+    const restored = await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
     const skipMessage = formatSkipReport(result.skipped, result.skippedLocalBooks)
+      + formatRestoreReport(restored)
     appStore.showToast(
       `恢复完成${skipMessage}，正在刷新页面`,
       result.skipped.length ? 'warning' : 'success',
@@ -837,6 +868,13 @@ async function restoreBackup(entry: EntryRow) {
   border-top: 1px solid var(--color-divider);
 }
 
+/* 从属于「同步阅读进度」的子开关：紧贴上一行，不再画分隔线。 */
+.sync-progress-toggle.prompt-toggle {
+  margin-top: var(--space-2);
+  padding-top: 0;
+  border-top: 0;
+}
+
 .sync-progress-toggle .setting-switch-copy {
   display: grid;
   gap: 3px;
@@ -889,6 +927,11 @@ async function restoreBackup(entry: EntryRow) {
 .sync-progress-toggle .switch-control.on span {
   transform: translateX(18px);
   background: var(--color-primary-soft-text);
+}
+
+.sync-progress-toggle .switch-control:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .remote-backup-list {
