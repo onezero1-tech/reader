@@ -453,20 +453,23 @@ describe('reserveImageSpace 漫画模式（用最小 DOM 桩，不依赖 jsdom�
   }) {
     const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
     const classes = new Set(opts.classes ?? [])
-    const style = new Map(Object.entries(opts.style ?? {}))
+    const styleStore: Record<string, string> = { ...(opts.style ?? {}) }
+    // Proxy 承担 CSSStyleDeclaration 的赋值/删除语义（getter/setter 成对会因
+    // Map.get 的 string|undefined 返回类型触发 TS2322）。
+    const style = new Proxy(styleStore, {
+      get: (target, prop: string) => {
+        if (prop === 'removeProperty') return (name: string) => { delete target[name] }
+        if (prop === 'setProperty') return (name: string, value: string) => { target[name] = value }
+        return target[prop]
+      },
+      set: (target, prop: string, value: string) => { target[prop] = String(value); return true },
+      deleteProperty: (target, prop: string) => { delete target[prop]; return true },
+    }) as unknown as CSSStyleDeclaration
     const paragraph = opts.paragraphText === undefined
       ? null
       : { textContent: opts.paragraphText }
     const image = {
-      style: {
-        get width() { return style.get('width') },
-        get height() { return style.get('height') },
-        get aspectRatio() { return style.get('aspect-ratio') },
-        set width(value: string) { style.set('width', value) },
-        set height(value: string) { style.set('height', value) },
-        set display(value: string) { style.set('display', value) },
-        removeProperty: (name: string) => style.delete(name),
-      } as unknown as Record<string, string> & { removeProperty: (name: string) => void },
+      style,
       closest: (selector: string) => {
         if (paragraph === null) return null
         return selector.includes('p') ? paragraph : null
@@ -479,7 +482,7 @@ describe('reserveImageSpace 漫画模式（用最小 DOM 桩，不依赖 jsdom�
       hasAttribute: (name: string) => attrs.has(name),
       getAttribute: (name: string) => attrs.get(name) ?? null,
     }
-    return { image, classes, style }
+    return { image, classes, style: styleStore }
   }
 
   function runComic(images: ReturnType<typeof makeComicImage>[]) {
@@ -492,10 +495,10 @@ describe('reserveImageSpace 漫画模式（用最小 DOM 桩，不依赖 jsdom�
     const [{ image, style }] = runComic([
       makeComicImage({ attrs: { src: 'p1.jpg' }, style: { height: '100%', 'aspect-ratio': '16/9' } }),
     ])
-    expect(style.get('height')).toBe('auto')
-    expect(style.get('aspect-ratio')).toBeUndefined()
-    expect(style.get('width')).toBe('100%')
-    expect(style.get('display')).toBe('block')
+    expect(style['height']).toBe('auto')
+    expect(style['aspect-ratio']).toBeUndefined()
+    expect(style['width']).toBe('100%')
+    expect(style['display']).toBe('block')
     expect(image.classList.contains('reader-image-block')).toBe(true)
     expect(image.classList.contains('reader-image-pending')).toBe(true)
   })
@@ -504,8 +507,8 @@ describe('reserveImageSpace 漫画模式（用最小 DOM 桩，不依赖 jsdom�
     const [{ style, classes }] = runComic([
       makeComicImage({ attrs: { src: 'p1.jpg', width: '720', height: '7492' } }),
     ])
-    expect(style.get('width')).toBe('100%')
-    expect(style.get('height')).toBe('auto')
+    expect(style['width']).toBe('100%')
+    expect(style['height']).toBe('auto')
     // 有可信尺寸就不需要加载骨架
     expect(classes.has('reader-image-pending')).toBe(false)
     expect(classes.has('reader-image-block')).toBe(true)

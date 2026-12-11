@@ -1,6 +1,6 @@
 # 代码质量 CI：Rust 单测/集成测试 + 前端类型检查与 vitest。
 #
-# 与 release.yml 的差别：这里只跑测试，不打安装包。触发条件是推送，失败即红。
+# 与 release.yml 的差别：这里只跑测试，不打安装包。触发条件是推送与手动运行，
 # 失败即红 —— 用最小的 runner 成本兜住「桌面端编译不过/测试挂」这类回归。
 name: Test
 
@@ -40,7 +40,7 @@ jobs:
 
       # 杀软并发竞态只出现在 Windows；Linux 上保持仓库约定的 -j 4 即可。
       - name: Run tests (lib + integration; live tests are #[ignore])
-        run: cargo test -j 4 --workspace
+        run: cargo test -j 4
 
   frontend-tests:
     name: vue-tsc + vitest
