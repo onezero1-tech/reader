@@ -60,7 +60,12 @@ fn load_sources() -> Vec<(String, BookSource)> {
 #[test]
 fn offline_sources_deserialize_and_load_jslib() {
     let sources = load_sources();
-    assert!(!sources.is_empty(), "tmp_probe/source-*.json 样本不存在");
+    if sources.is_empty() {
+        // tmp_probe/source-*.json 是本地脚本下载的样本, 不入库 ——
+        // 与 source_import_type_tolerance 的同类处理一致: 没有样本就跳过。
+        eprintln!("tmp_probe/source-*.json 样本不存在, 跳过离线兼容矩阵");
+        return;
+    }
     eprintln!("共 {} 个书源样本", sources.len());
 
     let mut results: Vec<String> = Vec::new();
