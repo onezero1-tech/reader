@@ -467,6 +467,64 @@ describe('explore controls', () => {
     expect(store.categories.map((c) => c.title)).toEqual(['总榜'])
   })
 
+  // 动态筛选（java.refreshExplore / 无 action 下拉）的核心 UX：exploreUrl 按新
+  // infoMap 重算分类后，用户停留的分类要按**标题**原位找回 —— 同一个分类的
+  // URL 可能已被重写（如 tag 参数按新筛选拼出），不能跳回第一个分类，也不能
+  // 因为旧 URL 失效就停在旧列表上。
+  it('keeps the active category by title after a dynamic-filter refresh', async () => {
+    getExploreKindsMock.mockResolvedValue([
+      { title: '题材', type: 'select', chars: ['全部', '恋爱'], default: '全部', url: '' },
+      { title: '书库', type: 'url', url: '/list?tag=all' },
+      { title: '排行', type: 'url', url: '/rank' },
+    ])
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [jsExploreSource()]
+    const store = useExploreStore()
+    await store.init()
+
+    await store.setCategory('/rank')
+    expect(store.activeCategoryUrl).toBe('/rank')
+    const callsBefore = exploreBookMock.mock.calls.length
+
+    // 用户换筛选 → exploreUrl 按新取值重算：同标题分类的 URL 已被重写
+    getExploreKindsMock.mockResolvedValue([
+      { title: '题材', type: 'select', chars: ['全部', '恋爱'], url: '' },
+      { title: '书库', type: 'url', url: '/list?tag=love' },
+      { title: '排行', type: 'url', url: '/rank?tag=love' },
+    ])
+    await store.selectOption(store.controls[0]!, '恋爱')
+
+    expect(store.activeCategoryUrl).toBe('/rank?tag=love')
+    expect(exploreBookMock.mock.calls.length).toBeGreaterThan(callsBefore)
+    // 取书请求必须带上新 infoMap：分类 URL 里的 {{infoMap[...]}} 模板在取书时求值
+    expect(exploreBookMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        bookSourceUrl: 'https://api.example.com',
+        ruleFindUrl: '/rank?tag=love',
+        infoMap: { 题材: '恋爱' },
+      }),
+    )
+  })
+
+  // 停留的分类在刷新后消失：回落第一个分类，列表重拉（不能停在旧分类）。
+  it('falls back to the first category when the active one disappears after refresh', async () => {
+    getExploreKindsMock.mockResolvedValue([
+      { title: '题材', type: 'select', chars: ['全部', '恋爱'], default: '全部', url: '' },
+      { title: '书库', type: 'url', url: '/list?tag=all' },
+      { title: '排行', type: 'url', url: '/rank' },
+    ])
+    const sourceStore = useSourceStore()
+    sourceStore.sources = [jsExploreSource()]
+    const store = useExploreStore()
+    await store.init()
+
+    await store.setCategory('/rank')
+    getExploreKindsMock.mockResolvedValue([{ title: '书库', type: 'url', url: '/list?tag=love' }])
+    await store.selectOption(store.controls[0]!, '恋爱')
+
+    expect(store.activeCategoryUrl).toBe('/list?tag=love')
+  })
+
   // 切源必须清掉 A 源的筛选条件，否则会把 A 的 infoMap 带进 B 源求值。
   it('clears infoMap when switching sources', async () => {
     getExploreKindsMock.mockResolvedValue([
@@ -867,11 +925,13 @@ describe('explore pagination', () => {
       bookSourceUrl: 'https://paged.example.test',
       ruleFindUrl: '/category/{{page}}/',
       page: 1,
+      infoMap: {},
     })
     expect(exploreBookMock).toHaveBeenNthCalledWith(2, {
       bookSourceUrl: 'https://paged.example.test',
       ruleFindUrl: '/category/{{page}}/',
       page: 2,
+      infoMap: {},
     })
   })
 

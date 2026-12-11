@@ -1174,8 +1174,39 @@ impl BookService {
     }
 
     async fn analyze_request(&self, user_ns: &str, source: &BookSource, rule: &str, key: &str, page: i32, base: &str) -> Result<RequestSpec, AppError> {
+        self.analyze_request_with_info_map(user_ns, source, rule, key, page, base, None).await
+    }
+
+    /// 带 `infoMap` 的 URL 求值（发现页动态筛选专用）。
+    ///
+    /// legado `WebBook.exploreBookAwait` 创建 AnalyzeUrl 时传入书源持久
+    /// InfoMap —— 分类 URL 里的 `{{infoMap['…']}}` 模板与 `@js:` 段因此能读到
+    /// 发现页下拉框等控件的当前取值。其余流水线（搜索/详情/目录）不传。
+    async fn analyze_request_with_info_map(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule: &str,
+        key: &str,
+        page: i32,
+        base: &str,
+        info_map: Option<HashMap<String, String>>,
+    ) -> Result<RequestSpec, AppError> {
         let (rule, key, base) = (rule.to_string(), key.to_string(), base.to_string());
-        self.run_source_task(user_ns, source, move |source| crate::parser::js::with_search_context(&key, page, || analyze_url(&rule, &key, page, &base, source))).await?
+        // legado 的 binding 始终存在（持久 InfoMap，可能为空）：`infoMap['x']`
+        // 读不到键时得到 undefined 而不是抛 ReferenceError，书源的
+        // `infoMap['x'] || 默认值` 兜底才成立。所以 Some 一律包裹，包括空 map。
+        self.run_source_task(user_ns, source, move |source| match info_map {
+            Some(map) => crate::parser::js::with_explore_info_map(&map, || {
+                crate::parser::js::with_search_context(&key, page, || {
+                    analyze_url(&rule, &key, page, &base, source)
+                })
+            }),
+            None => crate::parser::js::with_search_context(&key, page, || {
+                analyze_url(&rule, &key, page, &base, source)
+            }),
+        })
+        .await?
     }
 
     async fn parse_toc_page(&self, user_ns: &str, source: &BookSource, res: &FetchResponse, book_url: &str) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
@@ -1999,6 +2030,10 @@ impl BookService {
     }
 
     /// 可取消的发现页搜索(同 `search_book_cancellable`)。
+    ///
+    /// `info_map` 是发现页控件的当前取值：legado 把书源持久 InfoMap 传进
+    /// AnalyzeUrl，分类 URL 里的 `{{infoMap['…']}}` 模板与 `@js:` 段靠它读筛选
+    /// 状态 —— 缺了这层，`java.refreshExplore()` 式的动态筛选改了下拉框也不生效。
     pub async fn explore_book_cancellable(
         &self,
         user_ns: &str,
@@ -2007,14 +2042,36 @@ impl BookService {
         page: i32,
         cancel: Option<&CancelSignal>,
     ) -> Result<Vec<SearchBook>, AppError> {
+        self.explore_book_with_info_map_cancellable(user_ns, source, rule_find_url, page, HashMap::new(), cancel)
+            .await
+    }
+
+    pub async fn explore_book_with_info_map_cancellable(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        rule_find_url: &str,
+        page: i32,
+        info_map: HashMap<String, String>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Vec<SearchBook>, AppError> {
         if is_cancelled(cancel) {
             return Err(AppError::BadRequest(CANCELLED_ERR.to_string()));
         }
         if rule_find_url.trim().is_empty() {
             return Err(AppError::BadRequest("ruleFindUrl required".to_string()));
         }
-        let spec = self.analyze_request(user_ns, source, rule_find_url, "", page, &source.book_source_url).await?;
-
+        let spec = self
+            .analyze_request_with_info_map(
+                user_ns,
+                source,
+                rule_find_url,
+                "",
+                page,
+                &source.book_source_url,
+                Some(info_map),
+            )
+            .await?;
 
         let res = self.fetch_with_rate_cancellable(user_ns, source, spec, cancel).await?;
         let res = self.check_source_response(user_ns, source, res).await?;

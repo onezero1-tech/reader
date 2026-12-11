@@ -99,26 +99,49 @@ export function parseSourceImageOptions(rawSrc: string): SourceImageOption | nul
  *  永久压成一条横带, `height:auto` 也覆盖不了显式的 aspect-ratio。这里只负责铺满
  *  正文列和显示骨架, 加载完成后由 settleReaderImageLayout 按自然尺寸结算。
  *  与文字同段的插图、来源已给明确尺寸的图片、以及带 `,{json}` 选项的图标
- *  都不参与, 保留它们的原始排版。 */
+ *  都不参与, 保留它们的原始排版。
+ *
+ *  `comic: true`（漫画章节）走更激进的清洗：书源写死的布局声明（`height:100%`
+ *  会把长图纵向拉满一屏、`aspect-ratio` 会把它压成横带）全部剥掉, 统一按
+ *  「块级、铺满正文列、顶格」处理 —— 漫画页之间不允许任何排版间隙。 */
 const FALLBACK_IMAGE_CLASS = 'reader-image-pending'
 const READER_BLOCK_IMAGE_CLASS = 'reader-image-block'
 const TEXT_CONTAINER_SELECTOR = 'p, div, td, th, li, dd, blockquote'
 
-export function reserveImageSpace(root: HTMLElement) {
+/** 漫画章节里要剥掉的书源布局声明（保留 `width`/`height` 属性：它们给加载前
+ *  的宽高比占位用，是可信尺寸）。 */
+const COMIC_IMAGE_STRIPPED_PROPERTIES = [
+  'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
+  'aspect-ratio', 'object-fit', 'position', 'top', 'right', 'bottom', 'left',
+  'inset', 'float', 'transform', 'zoom',
+] as const
+
+export function reserveImageSpace(root: HTMLElement, options: { comic?: boolean } = {}) {
+  const comic = options.comic === true
   const images = Array.from(root.querySelectorAll('img')) as HTMLImageElement[]
   images.forEach((image) => {
     if (image.classList.contains('source-inline-bubble')) return
     // `,{json}` 图片是插件图标或带自定义尺寸的展示图, 不参与正文占位。
     if (parseSourceImageOptions(image.getAttribute('src') || '')) return
-    if (image.hasAttribute('width') && image.hasAttribute('height')) return
-    if (image.style.width || image.style.height || image.style.aspectRatio) return
     // 与文字同容器的图片通常是正文插图, 不铺满整列。
     const container = image.closest(TEXT_CONTAINER_SELECTOR)
     if (container && (container.textContent || '').trim()) return
+    const trustedSize = image.hasAttribute('width') && image.hasAttribute('height')
+    if (comic) {
+      for (const property of COMIC_IMAGE_STRIPPED_PROPERTIES) {
+        image.style.removeProperty(property)
+      }
+    } else {
+      if (trustedSize) return
+      if (image.style.width || image.style.height || image.style.aspectRatio) return
+    }
     image.style.width = '100%'
     image.style.height = 'auto'
+    if (comic) image.style.display = 'block'
     image.classList.add(READER_BLOCK_IMAGE_CLASS)
-    image.classList.add(FALLBACK_IMAGE_CLASS)
+    if (!trustedSize) {
+      image.classList.add(FALLBACK_IMAGE_CLASS)
+    }
   })
 }
 

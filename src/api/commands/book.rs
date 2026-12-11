@@ -67,6 +67,10 @@ pub struct ExploreBookRequest {
     book_source_url: Option<String>,
     #[serde(rename = "bookSource")]
     book_source: Option<BookSource>,
+    /// 发现页控件的当前取值（legado 持久 InfoMap）：分类 URL 里的
+    /// `{{infoMap['…']}}` 模板与 `@js:` 段靠它读筛选状态（动态筛选）。
+    #[serde(rename = "infoMap", default)]
+    info_map: HashMap<String, String>,
 }
 #[derive(Debug, Deserialize)]
 pub struct BookInfoRequest {
@@ -680,7 +684,7 @@ pub async fn explore_book(
     .await?;
     let list = state
         .book_service
-        .explore_book(&user_ns, &source, &rule_find_url, page)
+        .explore_book_with_info_map_cancellable(&user_ns, &source, &rule_find_url, page, req.info_map, None)
         .await?;
     Ok(ApiResponse::ok(
         serde_json::to_value(list).unwrap_or_default(),

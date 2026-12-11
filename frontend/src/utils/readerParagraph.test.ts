@@ -98,7 +98,10 @@ describe('splitParagraphs', () => {
       const html = splitParagraphs('文字\n<img src="a.png">', options)
 
       expect(html).toContain('<p class="reader-indent" style="margin-top: 0; margin-bottom: 0.5em;">文字</p>')
-      expect(html).toContain('</p><p style="margin-top: 0; margin-bottom: 0.5em;"><img src="a.png"></p>')
+      // 纯图段落不缩进也不给段距：行内基线空隙加段距会把相邻图片之间撑出白缝
+      // （漫画逐页长图被断成一片一片的直接原因），由 `p.reader-image-only` 的
+      // CSS（display:block + 行高 0）负责顶格拼接。
+      expect(html).toContain('</p><p class="reader-image-only" style="margin-top: 0; margin-bottom: 0;"><img src="a.png"></p>')
     })
   })
 
@@ -192,8 +195,8 @@ describe('splitParagraphsAroundExisting', () => {
     expect(html.match(/<p[ >]/g)).toHaveLength(6)
     expect(html).toContain('>第一段正文</p>')
     expect(html).toContain('>第四段正文</p>')
-    // 图片行保留在原位置, 且因为只有图不带首行缩进
-    expect(html).toContain(`<p style="margin-top: 0; margin-bottom: 0.5em;"><img src="pic.png"></p>`)
+    // 图片行保留在原位置; 纯图段落不缩进也不给段距（漫画拼接无缝）
+    expect(html).toContain(`<p class="reader-image-only" style="margin-top: 0; margin-bottom: 0;"><img src="pic.png"></p>`)
   })
 
   it('splits <br> inside an existing <p> and keeps its spacing/indent classes', () => {

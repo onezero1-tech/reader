@@ -6,6 +6,15 @@ export interface ExploreBookParams {
   bookSourceUrl: string
   ruleFindUrl: string
   page?: number
+  /**
+   * 发现页控件的当前取值（legado 持久 InfoMap）。
+   *
+   * legado 的 `WebBook.exploreBookAwait` 把它传进 AnalyzeUrl：分类 URL 里的
+   * `{{infoMap['…']}}` 模板与 `@js:` 段在**取书时**求值，读到的是下拉框等
+   * 控件的当前取值 —— 这是 `java.refreshExplore()` 式动态筛选的另一半：
+   * 控件只改 infoMap，请求本身在取书时才随取值变化。
+   */
+  infoMap?: Record<string, string>
 }
 
 /** 后端 `ExploreKind`（legado 同名实体）。 */
@@ -16,8 +25,8 @@ export interface ExploreKind {
   type?: string | null
   /** 控件点击/变更时执行的 JS。 */
   action?: string | null
-  /** select / toggle 的选项。 */
-  chars?: (string | null)[] | null
+  /** select / toggle 的选项（个别书源写逗号分隔字符串，后端已归一为数组）。 */
+  chars?: (string | null)[] | string | null
   default?: string | null
   /** 控件显示名：`'字面量'` 直接取用，否则是段 JS。 */
   viewName?: string | null
@@ -27,16 +36,23 @@ export interface ExploreKind {
 /** 发现页控件的规范类型。 */
 export type ExploreKindType = 'url' | 'text' | 'button' | 'toggle' | 'select'
 
-/** 归一化控件类型；legado 缺省为 `url`。 */
+/** 归一化控件类型；legado 缺省为 `url`。野外常见拼写别名（dropdown/spinner、
+ * input、switch）一并归一，与后端 `ExploreKind::kind_type` 保持一致。 */
 export function exploreKindType(kind: ExploreKind): ExploreKindType {
-  const raw = (kind.type ?? '').trim()
-  if (raw === 'text' || raw === 'button' || raw === 'toggle' || raw === 'select') return raw
+  const raw = (kind.type ?? '').trim().toLowerCase()
+  if (raw === 'text' || raw === 'input') return 'text'
+  if (raw === 'button' || raw === 'btn') return 'button'
+  if (raw === 'toggle' || raw === 'switch') return 'toggle'
+  if (raw === 'select' || raw === 'dropdown' || raw === 'spinner') return 'select'
   return 'url'
 }
 
-/** 非空选项列表（后端可能给出含 null 的数组）。 */
+/** 非空选项列表（后端可能给出含 null 的数组；个别书源的逗号分隔字符串
+ * 由后端归一，这里对漏网的字符串形态兜底）。 */
 export function exploreKindChars(kind: ExploreKind): string[] {
-  return (kind.chars ?? [])
+  const raw = kind.chars
+  const list = typeof raw === 'string' ? raw.split(/[,，]/) : (raw ?? [])
+  return list
     .map((item) => String(item ?? '').trim())
     .filter((item) => item.length > 0)
 }

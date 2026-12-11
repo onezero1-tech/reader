@@ -802,8 +802,8 @@ fn field_combination_detects_mode_per_segment() {
     // 完整的 bookUrl 脚本也要能落到这个值
     let script = r#"@js:result = java.getString("@href||$.url");
 if(!String(result)){
-	result = "https://books.example.com/column/{{$.alias_id||$.id}}/"
-	}
+        result = "https://books.example.com/column/{{$.alias_id||$.id}}/"
+        }
 result"#;
     let out = RuleEngine::eval_rule_on(script, &body, "https://books.example.com", false);
     assert_eq!(
@@ -1088,4 +1088,179 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 复杂 @js: 发现页的动态筛选（核心链路）：
+///
+/// legado 的 `WebBook.exploreBookAwait` 把书源持久 InfoMap 传进 AnalyzeUrl，
+/// 分类 URL 里的 `{{infoMap['…']}}` 模板与 `@js:` 段因此能读到下拉框等控件的
+/// 当前取值 —— 用户改完筛选后，即使分类 URL 字符串没变，真正发出的请求也会变。
+/// 桌面端靠 `with_explore_info_map` 把取值带进 URL 求值。
+#[test]
+fn explore_fetch_url_reads_info_map_templates() {
+    use reader_rust::crawler::url_analyzer::analyze_url;
+    use reader_rust::parser::js::{with_explore_info_map, with_source};
+
+    let src = source(json!({
+        "bookSourceName": "动态筛选源",
+        "bookSourceUrl": "https://filter.test"
+    }));
+
+    let mut info = HashMap::new();
+    info.insert("题材".to_string(), "romance".to_string());
+
+    // 模板型分类 URL：{{infoMap['…']}} 在取书时才求值
+    let spec = with_source(&src, || {
+        with_explore_info_map(&info, || {
+            analyze_url("https://filter.test/list?tag={{infoMap['题材']}}&p={{page}}", "", 2, "https://filter.test", &src)
+        })
+    })
+    .expect("infoMap 模板应当可求值");
+    assert!(spec.url.contains("tag=romance"), "实际 url: {}", spec.url);
+    assert!(spec.url.contains("p=2"), "页码占位符仍要可用: {}", spec.url);
+
+    // 缺省键是 undefined（不是 ReferenceError），书源 `|| 默认值` 兜底才成立
+    let spec = with_source(&src, || {
+        with_explore_info_map(&HashMap::new(), || {
+            analyze_url("https://filter.test/list?tag={{infoMap['题材'] || 'all'}}", "", 1, "https://filter.test", &src)
+        })
+    })
+    .expect("空 infoMap 读缺失键应当得到 undefined 而不是报错");
+    assert!(spec.url.contains("tag=all"), "实际 url: {}", spec.url);
+
+    // @js: 型分类 URL（聚合源把整条请求脚本写进分类 url）
+    let spec = with_source(&src, || {
+        with_explore_info_map(&info, || {
+            analyze_url(
+                "@js: var t = infoMap.get('题材') || 'hot'; var p = infoMap['题材'] === 'romance' ? 20 : 50; 'https://filter.test/api/books?tag=' + t + '&size=' + p;",
+                "", 1, "https://filter.test", &src,
+            )
+        })
+    })
+    .expect("@js: 分类 URL 应当可求值");
+    assert!(spec.url.contains("tag=romance"), "实际 url: {}", spec.url);
+    assert!(spec.url.contains("size=20"), "实际 url: {}", spec.url);
+
+    // 两种访问写法（Map 风格 get/put 与下标）都要可用
+    let spec = with_source(&src, || {
+        with_explore_info_map(&info, || {
+            analyze_url("https://filter.test/list?s={{infoMap.size()}}", "", 1, "https://filter.test", &src)
+        })
+    })
+    .expect("Map 风格访问应当可用");
+    assert!(spec.url.contains("s=1"), "实际 url: {}", spec.url);
+
+    // 求值结束后 infoMap 不得残留在可复用上下文里（否则同源的下一次脚本会
+    // 读到上一次的筛选值）
+    with_source(&src, || {
+        with_explore_info_map(&info, || {
+            analyze_url("https://filter.test/list?tag={{infoMap['题材']}}", "", 1, "https://filter.test", &src)
+        })
+    })
+    .expect("再次求值应当成功");
+    let leaked = with_source(&src, || {
+        reader_rust::parser::js::eval_js("typeof infoMap === 'undefined' ? 'gone' : 'leaked'", "", "https://filter.test")
+    })
+    .expect("后续脚本应执行成功");
+    assert_eq!(leaked, "gone", "infoMap 不得泄漏到下一次求值");
+}
+
+/// 野外书源把 `chars` 写成逗号分隔字符串、`style` 写成 JSON 字符串时，
+/// 不得让整个 kinds JSON 解析失败。
+#[test]
+fn explore_kind_accepts_string_chars_and_style() {
+    let kinds: Vec<reader_rust::model::book_source::ExploreKind> = serde_json::from_value(json!([
+        { "title": "题材", "type": "select", "chars": "全部,恋爱,奇幻", "default": "全部" },
+        { "title": "源站", "type": "select", "chars": "[\"源甲\",\"源乙\"]", "style": "{\"layout_flexGrow\": 1}" }
+    ]))
+    .expect("字符串形态的 chars/style 应当可反序列化");
+
+    assert_eq!(kinds[0].chars_list(), vec!["全部", "恋爱", "奇幻"]);
+    assert_eq!(kinds[0].default.as_deref(), Some("全部"));
+    assert_eq!(kinds[1].chars_list(), vec!["源甲", "源乙"]);
+    assert_eq!(kinds[1].style.as_ref().unwrap()["layout_flexGrow"], 1);
+
+    // 数组形态（规范写法）不受影响
+    let kinds: Vec<reader_rust::model::book_source::ExploreKind> = serde_json::from_value(json!([
+        { "title": "模式", "type": "toggle", "chars": [null, "夜间", "日间"] }
+    ]))
+    .unwrap();
+    assert_eq!(kinds[0].chars_list(), vec!["夜间", "日间"]);
+}
+
+/// 野外常见的 type 拼写变体不应退化成不可用的分类链接。
+#[test]
+fn explore_kind_normalizes_type_aliases() {
+    use reader_rust::model::book_source::ExploreKindType;
+    let kinds: Vec<reader_rust::model::book_source::ExploreKind> = serde_json::from_value(json!([
+        { "title": "a", "type": "dropdown" },
+        { "title": "b", "type": "Spinner" },
+        { "title": "c", "type": "input" },
+        { "title": "d", "type": "switch" },
+        { "title": "e", "type": "url" }
+    ]))
+    .unwrap();
+    assert_eq!(kinds[0].kind_type(), ExploreKindType::Select);
+    assert_eq!(kinds[1].kind_type(), ExploreKindType::Select);
+    assert_eq!(kinds[2].kind_type(), ExploreKindType::Text);
+    assert_eq!(kinds[3].kind_type(), ExploreKindType::Toggle);
+    assert_eq!(kinds[4].kind_type(), ExploreKindType::Url);
+}
+
+/// 动态筛选的完整后端链路：action 写登录头 → 发现页取书请求带该头部。
+///
+/// legado 聚合源的标准写法：exploreUrl / action 里 `source.putLoginHeader(...)`
+/// 存 token，分类请求靠它通过站点鉴权。putLoginHeader 在 kinds/action 求值期间
+/// 落盘，explore 取书（analyze_request）构建请求头时必须读到。
+#[test]
+fn explore_action_put_login_header_feeds_fetch_headers() {
+    use reader_rust::crawler::http_client::HttpClient;
+    use reader_rust::crawler::url_analyzer::analyze_url;
+    use reader_rust::parser::js::{with_explore_info_map, with_http_context, with_source};
+
+    // action 与取书求值必须共用同一个 HttpClient：登录头存在书源会话里，
+    // 会话按 client 实例隔离（换 client 就读不到上一步写入的头）。
+    let client = HttpClient::new(20, None).unwrap();
+    let root = std::env::temp_dir().join(format!("reader-explore-login-header-{}", uuid::Uuid::new_v4()));
+    let svc = BookService::new(
+        client.clone(),
+        RuleEngine::new().unwrap(),
+        FileCache::new(root.join("cache")),
+        root.to_str().unwrap(),
+    );
+
+    let src = source(json!({
+        "bookSourceName": "登录头源",
+        "bookSourceUrl": "https://auth.test",
+        "header": "{\"User-Agent\": \"reader-test\"}"
+    }));
+
+    // 1) action 求值里 putLoginHeader（书源在筛选脚本里刷新 token）
+    let outcome = svc
+        .explore_action(
+            &src,
+            "source.putLoginHeader(JSON.stringify({authorization: 'Bearer tk-123'})); java.refreshExplore();",
+            &HashMap::new(),
+        )
+        .expect("action 应当执行成功");
+    assert!(outcome.explore_refresh, "refreshExplore 应登记发现页刷新");
+
+    // 2) 取书求值时构建的请求头必须带上登录头（会话上下文与 1) 一致）
+    let context = client
+        .source_context("default", &src.book_source_url, None)
+        .expect("书源会话上下文应当可用");
+    let spec = with_http_context(context, || {
+        with_source(&src, || {
+            with_explore_info_map(&HashMap::new(), || {
+                analyze_url("https://auth.test/shelf", "", 1, "https://auth.test", &src)
+            })
+        })
+    })
+    .expect("取书 URL 求值应当成功");
+    let auth = spec
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.clone());
+    assert_eq!(auth.as_deref(), Some("Bearer tk-123"), "登录头必须进入取书请求: {:?}", spec.headers);
 }

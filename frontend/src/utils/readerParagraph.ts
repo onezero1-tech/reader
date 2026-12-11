@@ -122,10 +122,16 @@ export function splitParagraphs(
   const spacing = `${options.spacingEm}em`
   return paragraphs
     .map((paragraph) => {
-      const indent = options.firstLineIndent && hasVisibleText(paragraph)
-        ? ' class="reader-indent"'
-        : ''
-      return `<p${indent} style="margin-top: 0; margin-bottom: ${spacing};">${paragraph}</p>`
+      const hasText = hasVisibleText(paragraph)
+      // 纯图片段落（整段只有 <img>，漫画/插图章逐行一图的形态）不给段距也不给
+      // 缩进：行内基线空隙加段距会把相邻两张图之间撑出一条白缝，漫画页看起来
+      // 断成一片一片。配 `p.reader-image-only` 的 CSS（display:block + 行高 0）。
+      const imageOnly = !hasText && /<img[\s/>]/i.test(paragraph)
+      const className = imageOnly
+        ? 'reader-image-only'
+        : options.firstLineIndent && hasText ? 'reader-indent' : ''
+      const marginBottom = imageOnly ? '0' : spacing
+      return `<p${className ? ` class="${className}"` : ''} style="margin-top: 0; margin-bottom: ${marginBottom};">${paragraph}</p>`
     })
     .join('')
 }

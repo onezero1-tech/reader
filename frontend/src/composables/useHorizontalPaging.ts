@@ -292,8 +292,14 @@ function constrainBlockMedia(blockHtml: string, pageHeightPx: number, lineHeight
     wrapper.querySelectorAll<HTMLElement | SVGElement | MathMLElement>(MEDIA_ELEMENT_SELECTOR),
   )
   if (!media.length) return blockHtml
-  // 下限兜底: 页面很矮时也别把媒体压得只剩一条缝。
-  const maxHeight = Math.max(pageHeightPx * 0.5, pageHeightPx - lineHeightPx * 2)
+  // 纯媒体块（整块只有图没有字，漫画逐页长图就是这种形态）允许占满整页：
+  // 它们独占一页（splitBlockAtMedia 已按媒体边界拆块），压到半页高只会让
+  // 每页图片下方留出一大片空底。含文字的块维持「半页」上限 —— 图后还要
+  // 至少放得下一个字符，分页器才能把剩余文字流到下一页（issue #10）。
+  const blockHasText = Boolean((wrapper.textContent || '').trim())
+  const maxHeight = blockHasText
+    ? Math.max(pageHeightPx * 0.5, pageHeightPx - lineHeightPx * 2)
+    : pageHeightPx
   for (const element of media) {
     // 段评气泡等行内小图标靠 em 尺寸维持在行内, 不参与插图缩放。
     if (element.matches(INLINE_ICON_IMAGE_SELECTOR)) continue
@@ -507,7 +513,11 @@ export function useHorizontalPaging(
     const paragraphSpacing = `${config.value.paragraphSpacing}em`
     root.querySelectorAll<HTMLParagraphElement>('p').forEach((paragraph) => {
       paragraph.style.marginTop = '0'
-      paragraph.style.marginBottom = paragraphSpacing
+      // 纯图片段落（漫画逐页长图）不给段距：否则每页底部都垫出一行空隙，
+      // 相邻两页之间看起来断开。与纵向模式的 `reader-image-only` 同一语义。
+      const imageOnly = !((paragraph.textContent || '').trim())
+        && Boolean(paragraph.querySelector('img'))
+      paragraph.style.marginBottom = imageOnly ? '0' : paragraphSpacing
     })
     // 行高同样必须内联: 原书常把 line-height 写在 .epub-chapter-content / 段落
     // 的类上, 样式表里的 `inherit !important` 在测量容器(不在 scoped 作用域)

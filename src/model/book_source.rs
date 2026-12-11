@@ -101,21 +101,39 @@ pub struct ExploreKind {
     #[serde(rename = "type")]
     pub kind_type: Option<String>,
     pub action: Option<String>,
+    /// 下拉框（select）/开关（toggle）的选项列表。
+    ///
+    /// legado 实体是 `Array<String?>`，但野外书源常写成**逗号分隔的字符串**
+    /// （`"chars": "全部,恋爱,奇幻"`）—— 这类写法会让严格 JSON 解析整体报错，
+    /// 整个发现页退到纯文本切分，一个控件都渲染不出来。这里两种形态都收。
+    #[serde(default, deserialize_with = "deserialize_chars")]
     pub chars: Option<Vec<Option<String>>>,
     pub default: Option<String>,
     /// 控件显示名：`'字面量'` 直接取用，否则是段 JS（legado 语义）。
     pub view_name: Option<String>,
+    /// flex 布局样式（`layout_flexGrow` / `layout_flexBasisPercent` …）。
+    /// 个别书源会把整个样式对象写成一个 JSON 字符串，同样宽容处理。
+    #[serde(default, deserialize_with = "deserialize_style")]
     pub style: Option<Value>,
 }
 
 impl ExploreKind {
     /// 归一化后的控件类型；legado 缺省值是 `url`。
+    ///
+    /// 野外常见别名（`dropdown`/`spinner` 都是下拉框、`link` 是普通分类）也
+    /// 一并归一，避免拼写差异让控件退化成不可用的分类链接。
     pub fn kind_type(&self) -> ExploreKindType {
-        match self.kind_type.as_deref().map(str::trim) {
-            Some("text") => ExploreKindType::Text,
-            Some("button") => ExploreKindType::Button,
-            Some("toggle") => ExploreKindType::Toggle,
-            Some("select") => ExploreKindType::Select,
+        match self
+            .kind_type
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("text") | Some("input") => ExploreKindType::Text,
+            Some("button") | Some("btn") => ExploreKindType::Button,
+            Some("toggle") | Some("switch") => ExploreKindType::Toggle,
+            Some("select") | Some("dropdown") | Some("spinner") => ExploreKindType::Select,
             _ => ExploreKindType::Url,
         }
     }
@@ -140,6 +158,88 @@ pub enum ExploreKindType {
     Button,
     Toggle,
     Select,
+}
+
+/// `ExploreKind.chars` 的宽容反序列化：数组是规范形态，逗号分隔的字符串也收。
+///
+/// 见结构体字段注释 —— 这类写法不是想象出来的，是聚合书源的真实输出；不收
+/// 的后果是整个 kinds JSON 解析失败，发现页连可点分类都不剩。
+fn deserialize_chars<'de, D>(deserializer: D) -> Result<Option<Vec<Option<String>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => Ok(Some(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    Value::Null => None,
+                    Value::String(text) => Some(text),
+                    other => Some(other.to_string()),
+                })
+                .collect(),
+        )),
+        Value::String(raw) => Ok(Some(
+            split_chars_string(&raw).into_iter().map(Some).collect(),
+        )),
+        other => Ok(Some(vec![Some(other.to_string())])),
+    }
+}
+
+/// 逗号分隔的 `chars` 字符串 → 选项列表。
+///
+/// 先尝试按 JSON 数组解析（`"[\"a\",\"b\"]"`），失败再按中英文逗号切分；
+/// 前后空白与空段剔除。切不开也不含逗号时整串就是一个选项。
+fn split_chars_string(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+        return items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::Null => None,
+                Value::String(text) => Some(text.trim().to_string()).filter(|t| !t.is_empty()),
+                other => Some(other.to_string()),
+            })
+            .collect();
+    }
+    raw.split([',', '，'])
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// `ExploreKind.style` 的宽容反序列化：对象是规范形态，JSON 字符串也收。
+fn deserialize_style<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                Ok(None)
+            } else {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(parsed) => Ok(Some(parsed)),
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+        other => Ok(Some(other)),
+    }
 }
 
 fn deserialize_rule_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

@@ -443,3 +443,79 @@ describe('ensureSvgNamespace', () => {
     expect(fixed).toContain('xmlns=')
   })
 })
+
+describe('reserveImageSpace 漫画模式（用最小 DOM 桩，不依赖 jsdom）', () => {
+  function makeComicImage(opts: {
+    attrs?: Record<string, string>
+    classes?: string[]
+    style?: Record<string, string>
+    paragraphText?: string
+  }) {
+    const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
+    const classes = new Set(opts.classes ?? [])
+    const style = new Map(Object.entries(opts.style ?? {}))
+    const paragraph = opts.paragraphText === undefined
+      ? null
+      : { textContent: opts.paragraphText }
+    const image = {
+      style: {
+        get width() { return style.get('width') },
+        get height() { return style.get('height') },
+        get aspectRatio() { return style.get('aspect-ratio') },
+        set width(value: string) { style.set('width', value) },
+        set height(value: string) { style.set('height', value) },
+        set display(value: string) { style.set('display', value) },
+        removeProperty: (name: string) => style.delete(name),
+      } as unknown as Record<string, string> & { removeProperty: (name: string) => void },
+      closest: (selector: string) => {
+        if (paragraph === null) return null
+        return selector.includes('p') ? paragraph : null
+      },
+      classList: {
+        add: (name: string) => classes.add(name),
+        contains: (name: string) => classes.has(name),
+        remove: (name: string) => classes.delete(name),
+      },
+      hasAttribute: (name: string) => attrs.has(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+    }
+    return { image, classes, style }
+  }
+
+  function runComic(images: ReturnType<typeof makeComicImage>[]) {
+    const root = { querySelectorAll: () => images.map(({ image }) => image) } as unknown as HTMLElement
+    reserveImageSpace(root, { comic: true })
+    return images
+  }
+
+  it('strips source layout overrides and forces block display', () => {
+    const [{ image, style }] = runComic([
+      makeComicImage({ attrs: { src: 'p1.jpg' }, style: { height: '100%', 'aspect-ratio': '16/9' } }),
+    ])
+    expect(style.get('height')).toBe('auto')
+    expect(style.get('aspect-ratio')).toBeUndefined()
+    expect(style.get('width')).toBe('100%')
+    expect(style.get('display')).toBe('block')
+    expect(image.classList.contains('reader-image-block')).toBe(true)
+    expect(image.classList.contains('reader-image-pending')).toBe(true)
+  })
+
+  it('keeps trusted width/height attributes for pre-load aspect ratio', () => {
+    const [{ style, classes }] = runComic([
+      makeComicImage({ attrs: { src: 'p1.jpg', width: '720', height: '7492' } }),
+    ])
+    expect(style.get('width')).toBe('100%')
+    expect(style.get('height')).toBe('auto')
+    // 有可信尺寸就不需要加载骨架
+    expect(classes.has('reader-image-pending')).toBe(false)
+    expect(classes.has('reader-image-block')).toBe(true)
+  })
+
+  it('leaves illustrations that share a container with text untouched', () => {
+    const [{ style, classes }] = runComic([
+      makeComicImage({ attrs: { src: 'pic.jpg' }, paragraphText: '图注：某话结束' }),
+    ])
+    expect(style['width']).toBeUndefined()
+    expect(classes.has('reader-image-block')).toBe(false)
+  })
+})

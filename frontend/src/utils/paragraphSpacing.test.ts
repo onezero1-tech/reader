@@ -32,7 +32,9 @@ describe('段落间距', () => {
     // 测量容器直接挂在 body 下, 不在 Vue scoped 的 data-v 祖先链里;
     // `:deep(.chapter-text p)` 在测量端不生效, 内联 margin 才能保证两边同一份几何。
     expect(PAGING_SOURCE).toMatch(/root\.querySelectorAll<HTMLParagraphElement>\('p'\)/)
-    expect(PAGING_SOURCE).toContain('paragraph.style.marginBottom = paragraphSpacing')
+    expect(PAGING_SOURCE).toContain("paragraph.style.marginBottom = imageOnly ? '0' : paragraphSpacing")
+    // 纯图片段落（漫画逐页长图）在分页测量端同样不给段距, 测量与实际页一致
+    expect(PAGING_SOURCE).toContain('paragraph.querySelector(\'img\')')
     expect(PAGING_SOURCE).toContain('config.value.paragraphSpacing')
     // 不要再加一条测量端看不见的 `.chapter-text p { margin: var(--p-spacing) }`
     expect(SOURCE).not.toMatch(

@@ -93,6 +93,8 @@ export const useExploreStore = defineStore('explore', () => {
 
   const activeSourceUrl = ref<string>('')
   const activeCategoryUrl = ref<string>('')
+  /** 当前分类的标题：动态筛选刷新后按标题原位找回分类（URL 可能已被重写）。 */
+  const activeCategoryTitle = ref<string>('')
   const kinds = ref<ExploreKind[]>([])
   const categoriesLoading = ref(false)
   const categoriesError = ref<string | null>(null)
@@ -257,6 +259,15 @@ export const useExploreStore = defineStore('explore', () => {
    * 用「解析结果为空」而不是「像不像 JS 字面量」做判据：书源写法千奇百怪，
    * 启发式规则总会漏；结果为空才回退，既覆盖全部情况，也不给正常书源加 IPC。
    */
+  /** 控件取值快照：剔除空串，避免把空串当作用户选择覆盖书源默认值。 */
+  function infoMapPayload(): Record<string, string> {
+    const payload: Record<string, string> = {}
+    for (const [key, value] of Object.entries(infoMap.value)) {
+      if (value !== '') payload[key] = value
+    }
+    return payload
+  }
+
   async function loadKinds(source: BookSource): Promise<ExploreKind[]> {
     if (!isJsExploreUrl(source.exploreUrl)) {
       const local = parseExploreCategories(source.exploreUrl)
@@ -268,11 +279,7 @@ export const useExploreStore = defineStore('explore', () => {
     }
 
     // 只提交有值的项，避免把空串当作用户选择覆盖书源默认值。
-    const payload: Record<string, string> = {}
-    for (const [key, value] of Object.entries(infoMap.value)) {
-      if (value !== '') payload[key] = value
-    }
-    const raw = await getExploreKinds({ bookSourceUrl: source.bookSourceUrl, infoMap: payload })
+    const raw = await getExploreKinds({ bookSourceUrl: source.bookSourceUrl, infoMap: infoMapPayload() })
     return normalizeKinds(raw)
   }
 
@@ -295,7 +302,7 @@ export const useExploreStore = defineStore('explore', () => {
     infoMap.value = merged
   }
 
-  async function refreshCategories(sourceChanged: boolean) {
+  async function refreshCategories(sourceChanged: boolean, keepCategory = false) {
     const source = currentSource.value
     if (!source) {
       categoriesToken += 1
@@ -337,16 +344,38 @@ export const useExploreStore = defineStore('explore', () => {
       booksToken += 1
       loading.value = false
       activeCategoryUrl.value = ''
+      activeCategoryTitle.value = ''
       books.value = []
       hasMore.value = false
       return
     }
 
-    const activeCategoryStillValid = next.some(
-      (kind) => exploreKindType(kind) === 'url' && (kind.url ?? '').trim() === activeCategoryUrl.value,
+    const urlKinds = next.filter((kind) => exploreKindType(kind) === 'url')
+
+    // 动态筛选（无 action 的下拉 / java.refreshExplore()）：exploreUrl 已按新
+    // infoMap 重新生成了分类。用户停留的分类要**原位续看** —— legado 的筛选
+    // 语义是“改筛选 → 当前分类的请求参数变化”，直接跳回第一个分类等于把
+    // 用户的选择丢掉。分类按标题找回（URL 可能已被重写，如 tag 参数按新
+    // 筛选重新拼出），找不到才回落第一个分类。
+    if (keepCategory && !sourceChanged) {
+      const title = activeCategoryTitle.value
+      const kept = title
+        ? urlKinds.find((kind) => kind.title === title && (kind.url ?? '').trim())
+        : undefined
+      if (kept) {
+        activeCategoryUrl.value = (kept.url ?? '').trim()
+        await resetAndFetch()
+        return
+      }
+    }
+
+    const activeCategoryStillValid = urlKinds.some(
+      (kind) => (kind.url ?? '').trim() === activeCategoryUrl.value,
     )
     if (sourceChanged || !activeCategoryStillValid) {
       activeCategoryUrl.value = firstCategoryUrl
+      const firstKind = urlKinds.find((kind) => (kind.url ?? '').trim() === firstCategoryUrl)
+      activeCategoryTitle.value = firstKind?.title ?? ''
       await resetAndFetch()
     }
   }
@@ -368,23 +397,20 @@ export const useExploreStore = defineStore('explore', () => {
     // action 可为空（legado 允许）：此时控件只负责写 infoMap，但**仍要刷新
     // 发现页** —— exploreUrl 会按新取值重新生成分类，否则用户改了下拉框却
     // 什么也没发生。书源自己配了 action 时由 action 决定是否刷新
-    //（它通常以 java.refreshExplore() 结尾）。
+    //（它通常以 java.refreshExplore() 结尾）。两种刷新都要**保留用户停留的
+    // 分类**并重拉列表 —— 这是动态筛选的主路径。
     if (!action) {
-      await refreshCategories(true)
+      await refreshCategories(false, true)
       return null
     }
 
     categoriesError.value = null
     let outcome: ExploreActionOutcome | null = null
     try {
-      const payload: Record<string, string> = {}
-      for (const [key, entry] of Object.entries(infoMap.value)) {
-        if (entry !== '') payload[key] = entry
-      }
       outcome = await runExploreAction({
         bookSourceUrl: source.bookSourceUrl,
         action,
-        infoMap: payload,
+        infoMap: infoMapPayload(),
       })
     } catch (err: unknown) {
       categoriesError.value = (err as Error)?.message || '书源动作执行失败'
@@ -392,8 +418,8 @@ export const useExploreStore = defineStore('explore', () => {
     }
 
     if (outcome.exploreRefresh) {
-      // 刷新发现页：重算分类并回到第一个分类。
-      await refreshCategories(true)
+      // 刷新发现页：重算分类，保留用户停留的分类并重拉列表。
+      await refreshCategories(false, true)
     }
     applyIntents(outcome)
     // 面板（更新书源 / 书源设置）与 toast 由视图消费：它们要渲染组件/弹提示，
@@ -540,6 +566,7 @@ export const useExploreStore = defineStore('explore', () => {
       books.value = []
       kinds.value = []
       hasMore.value = false
+      activeCategoryTitle.value = ''
     }
     await refreshCategories(sourceChanged)
   }
@@ -549,6 +576,11 @@ export const useExploreStore = defineStore('explore', () => {
     if (!nextUrl) return
     if (activeCategoryUrl.value !== nextUrl) {
       activeCategoryUrl.value = nextUrl
+      // 记下标题：动态筛选刷新后按标题原位找回这个分类。
+      const kind = kinds.value.find(
+        (item) => exploreKindType(item) === 'url' && (item.url ?? '').trim() === nextUrl,
+      )
+      activeCategoryTitle.value = kind?.title ?? ''
       await resetAndFetch()
     }
   }
@@ -592,6 +624,9 @@ export const useExploreStore = defineStore('explore', () => {
         bookSourceUrl: sourceUrl,
         ruleFindUrl: categoryUrl,
         page: requestPage,
+        // 控件取值快照：legado 把持久 InfoMap 传进 AnalyzeUrl，分类 URL 里的
+        // {{infoMap['…']}} 模板与 @js: 段在取书时求值 —— 动态筛选的另一半。
+        infoMap: infoMapPayload(),
       })
 
       // 期间用户切了源/分类：本轮结果作废，且不能碰任何共享状态。

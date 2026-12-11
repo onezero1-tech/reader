@@ -167,6 +167,14 @@ thread_local! {
     /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
     /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// 发现页取书请求的动态筛选取值（legado `exploreInfoMapList`）。
+    ///
+    /// legado 的 `WebBook.exploreBookAwait` 会把书源的持久 InfoMap 传进
+    /// AnalyzeUrl：分类 URL 里的 `{{infoMap['…']}}` 模板与 `@js:` 段因此能读到
+    /// 下拉框等控件的当前取值 —— 用户改完筛选后，即使分类 URL 字符串没变，
+    /// 真正发出的请求也会变。桌面端用 thread-local 把这层取值带进 URL 求值
+    ///（`eval_js_url` 不经过 bindings 参数，只能在求值入口统一注入）。
+    static ACTIVE_EXPLORE_INFO_MAP: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
 }
 
 /// 取出并清空当前线程登记的发现页意图。
@@ -194,6 +202,16 @@ pub fn with_http_context<T>(http: SourceHttpContext, f: impl FnOnce() -> T) -> T
 
 pub fn with_search_context<T>(key: &str, page: i32, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_SEARCH, Some((key.to_string(), page)), f)
+}
+
+/// 在 `f` 期间注入发现页动态筛选取值（`infoMap` 绑定）。
+///
+/// 只被 `explore_book` 的 URL 求值路径调用：搜索/详情/目录不受影响。map 为空
+/// 时也要注入 —— legado 的绑定始终存在（持久 InfoMap），`infoMap['x']` 读不到
+/// 键时应得到 undefined 而不是抛 ReferenceError，书源的
+/// `infoMap['x'] || 默认值` 兜底才成立。
+pub fn with_explore_info_map<T>(map: &HashMap<String, String>, f: impl FnOnce() -> T) -> T {
+    with_thread_local(&ACTIVE_EXPLORE_INFO_MAP, Some(map.clone()), f)
 }
 
 pub fn source_http_context(source_url: &str) -> anyhow::Result<SourceHttpContext> {
@@ -622,9 +640,11 @@ pub fn eval_explore_kinds(
 
 /// 求值发现页控件的 `action`（按钮点击 / 下拉选择 / 输入框防抖回调）。
 ///
-/// 与 [`eval_explore_kinds`] 的区别是同时注入 `java`：`action` 里最常见的就是
-/// `java.refreshExplore()`、`java.open('login','http',null)`、`java.searchBook(...)`。
-/// 这些调用会写进 `LoginEffects`，由调用方（IPC 命令）回传给前端执行。
+/// 与 [`eval_explore_kinds`] 目前是同一个实现：两者都会走完整 prelude，
+/// `java` 在两边都可用 —— `action` 里最常见的 `java.refreshExplore()`、
+/// `java.open('login','http',null)`、`java.searchBook(...)` 写进
+/// `LoginEffects` / 意图槽位，由调用方（IPC 命令）回传给前端执行。
+/// 拆成两个入口只是为了让调用方语义可读；行为分叉时两边都要过测试。
 pub fn eval_explore_action(
     script: &str,
     // 发现页没有书籍上下文；此参数为书源地址（source.getKey() 的空值回退）。
@@ -3234,6 +3254,35 @@ fn with_reusable_context<T>(
     result
 }
 
+/// 把 `{"__infoMap": {...}}` 信封解包成带 Map 风格方法的 `infoMap` 全局对象。
+///
+/// 方法必须定义成**不可枚举**属性：否则 `Object.keys(infoMap)` / `size()`
+/// 会把 get/put 这些函数也数成数据项，书源若遍历 infoMap 就会拿到一堆函数值。
+fn install_info_map_object(ctx: &rquickjs::Ctx<'_>, raw: &str) -> anyhow::Result<()> {
+    let unpacked = eval_script(
+        ctx.clone(),
+        &format!(
+            "(function () {{\n\
+             var env = {raw};\n\
+             var m = env.__infoMap || {{}};\n\
+             function def(name, fn) {{\n\
+               Object.defineProperty(m, name, {{ value: fn, enumerable: false, writable: true, configurable: true }});\n\
+             }}\n\
+             def('get', function (k) {{ var v = m[k]; return v === undefined ? null : v; }});\n\
+             def('put', function (k, v) {{ m[k] = v; return v; }});\n\
+             def('containsKey', function (k) {{ return Object.prototype.hasOwnProperty.call(m, k); }});\n\
+             def('size', function () {{ return Object.keys(m).length; }});\n\
+             def('keySet', function () {{ return Object.keys(m); }});\n\
+             def('isEmpty', function () {{ return Object.keys(m).length === 0; }});\n\
+             def('toString', function () {{ return JSON.stringify(m); }});\n\
+             return m;\n\
+             }})()"
+        ),
+    )?;
+    ctx.globals().set("infoMap", unpacked)?;
+    Ok(())
+}
+
 fn eval_js_inner_with_source(
     script: &str,
     input: Option<&str>,
@@ -4083,27 +4132,19 @@ fn eval_js_inner_with_source(
             // `size()` 会把 get/put 这些函数也数成数据项, 书源若遍历 infoMap
             // 就会拿到一堆函数值。
             if let Some(raw) = bindings.get("infoMap").and_then(JsonValue::as_str) {
-                let unpacked = eval_script(
-                    ctx.clone(),
-                    &format!(
-                        "(function () {{\n\
-                         var env = {raw};\n\
-                         var m = env.__infoMap || {{}};\n\
-                         function def(name, fn) {{\n\
-                           Object.defineProperty(m, name, {{ value: fn, enumerable: false, writable: true, configurable: true }});\n\
-                         }}\n\
-                         def('get', function (k) {{ var v = m[k]; return v === undefined ? null : v; }});\n\
-                         def('put', function (k, v) {{ m[k] = v; return v; }});\n\
-                         def('containsKey', function (k) {{ return Object.prototype.hasOwnProperty.call(m, k); }});\n\
-                         def('size', function () {{ return Object.keys(m).length; }});\n\
-                         def('keySet', function () {{ return Object.keys(m); }});\n\
-                         def('isEmpty', function () {{ return Object.keys(m).length === 0; }});\n\
-                         def('toString', function () {{ return JSON.stringify(m); }});\n\
-                         return m;\n\
-                         }})()"
-                    ),
-                )?;
-                globals.set("infoMap", unpacked)?;
+                install_info_map_object(&ctx, raw)?;
+            }
+        }
+
+        // 发现页取书（exploreBook）的动态筛选：分类 URL 求值（`eval_js_url`）
+        // 不经过 bindings 参数，thread-local 里登记的控件取值在这里统一注入。
+        // 绑定始终存在（可能与 legado 一致的空 map），读不到键时是 undefined。
+        // 调用方已显式传 infoMap 绑定时以其为准。
+        let mut injected_explore_info_map = false;
+        if !bindings.map(|b| b.contains_key("infoMap")).unwrap_or(false) {
+            if let Some(map) = ACTIVE_EXPLORE_INFO_MAP.with(|cell| cell.borrow().clone()) {
+                install_info_map_object(&ctx, &info_map_binding(&map))?;
+                injected_explore_info_map = true;
             }
         }
 
@@ -4180,6 +4221,12 @@ fn eval_js_inner_with_source(
                 _ => String::new(),
             }
         };
+        // 可复用上下文是按书源缓存的：thread-local 注入的 infoMap 属于**单次**
+        // 求值（legado 每次求值都重建绑定），不清掉会泄漏给同源的下一次脚本
+        // —— 例如探索之后的搜索会读到上一次的筛选取值。
+        if injected_explore_info_map {
+            let _ = eval_script(ctx.clone(), "try { delete globalThis.infoMap } catch (e) {} undefined");
+        }
         Ok(result)
     }).map_err(|err| { push_js_log(format!("[脚本] {err}")); err })
 }

@@ -267,6 +267,7 @@
               >
                 <div
                   class="chapter-text horizontal-page-content"
+                  :class="{ 'reader-comic': comicChapter }"
                   :style="{
                     '--p-spacing': config.paragraphSpacing + 'em',
                     '--reader-line-height': config.lineHeight.toString(),
@@ -293,6 +294,7 @@
           <div
             ref="chapterTextRef"
             class="chapter-text"
+            :class="{ 'reader-comic': comicChapter }"
             :style="{
               '--p-spacing': config.paragraphSpacing + 'em',
               '--reader-line-height': config.lineHeight.toString(),
@@ -338,6 +340,7 @@
             class="chapter-text"
             data-role="continuous"
             :data-chapter-index="chapter.index"
+            :class="{ 'reader-comic': isComicChapterHtml(chapter.html) }"
             :style="{
               '--p-spacing': config.paragraphSpacing + 'em',
               '--reader-line-height': config.lineHeight.toString(),
@@ -521,6 +524,7 @@ import {
 } from '../utils/sourceImageOptions'
 import { detectMediaContent, mediaProxyUrl } from '../utils/mediaContent'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
+import { detectComicChapter } from '../utils/comicChapter'
 import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
 import { handleReaderFontSizeWheel } from '../utils/readerFontSize'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
@@ -1455,8 +1459,16 @@ function formatChapterHtml(rawText: string) {
       }
       paragraph.innerHTML = paragraph.innerHTML.replace(/^[\u3000\u00A0 \t]+/, '')
       paragraph.style.marginTop = '0'
-      paragraph.style.marginBottom = `${config.value.paragraphSpacing}em`
-      paragraph.classList.toggle('reader-indent', config.value.firstLineIndent)
+      // 纯图片段落（漫画/插图章逐行一图）不给段距：相邻两张图之间不能垫出白缝。
+      // 与 splitParagraphs 生成的 `reader-image-only` 段落共用同一份 CSS。
+      const imageOnly = !plainText && Boolean(paragraph.querySelector('img'))
+      if (imageOnly) {
+        paragraph.classList.add('reader-image-only')
+        paragraph.style.marginBottom = '0'
+      } else {
+        paragraph.style.marginBottom = `${config.value.paragraphSpacing}em`
+        paragraph.classList.toggle('reader-indent', config.value.firstLineIndent)
+      }
     })
     // 章节里「有 <p>」不代表整章都成段: 一类书源只在插图下方给署名加一个
     // `<p>`, 正文主体仍是裸文本行。旧实现以 paragraphs.length 作二选一条件,
@@ -1489,7 +1501,9 @@ function formatChapterHtml(rawText: string) {
     store.book?.origin || '',
     store.currentChapter?.url || '',
   )
-  reserveImageSpace(wrapper)
+  // 漫画章节的判定基于最终 HTML（与模板层的 `comicChapter` computed 同一判据），
+  // 走块图清洗：铺满正文列 + display:block，页间不留排版间隙。
+  reserveImageSpace(wrapper, { comic: detectComicChapter(store.book, wrapper.innerHTML) })
   highlightSearchText(wrapper)
   return wrapper.innerHTML
 }
@@ -1642,6 +1656,17 @@ const formattedContent = computed(() => {
   // 顶部的章名与普通章节保持一致，读者对目录位置的心智模型也一致。
   return formatChapterHtml(store.displayContent || '')
 })
+
+/** 当前章是否按漫画排版（kind 含漫画，或整章几乎全是图片块）。
+ *
+ *  命中后容器挂 `reader-comic` 类：图片块级顶格拼接，页与页之间不留白缝，
+ *  横向分页也允许单图占满一页（不再压到半页高）。 */
+const comicChapter = computed(() => detectComicChapter(store.book, formattedContent.value))
+
+/** 连续阅读模式下逐章判定（连续容器里同时挂着多章，各章形态可能不同）。 */
+function isComicChapterHtml(html: string): boolean {
+  return detectComicChapter(store.book, html)
+}
 
 /** 上一章 PDF 页渲染的释放函数: 换章/卸载时必须调用, 否则 canvas 与文档常驻 */
 let disposePdfPages: (() => void) | null = null
@@ -5571,6 +5596,36 @@ watch(
   height: auto !important;
   aspect-ratio: auto !important;
   background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+/* 纯图片段落（漫画逐页长图、插图章逐行一图）之间不允许任何排版间隙。
+ *
+ *  三条都在杀同一类白缝:
+ *  1. 段距 —— 图片行的 <p> 按用户段距写 margin, 页与页之间会垫出一行空隙;
+ *  2. 行内基线空隙 —— img 默认 display:inline, 基线以下的 descender 空间会按
+ *     行高(默认 1.8)撑出一条白缝;
+ *  3. 首行缩进 —— 纯图段落带 text-indent 会把图整体右推。
+ *  `reader-comic`（漫画章）对整章图片生效; `reader-image-only` 对任意章节里
+ *  的纯图段落生效。 */
+:deep(.chapter-text p.reader-image-only) {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding: 0;
+  line-height: 0;
+  text-indent: 0;
+  text-align: center;
+}
+
+:deep(.chapter-text p.reader-image-only img),
+:deep(.chapter-text.reader-comic img) {
+  display: block;
+  vertical-align: top;
+}
+
+/* 漫画章节: 图片统一铺满正文列, 顶格拼接。加载完成后的自然尺寸结算
+   (settleReaderImageLayout)保持同一形态 —— 只更新比例, 不改块级布局。 */
+:deep(.chapter-text.reader-comic img.reader-image-pending) {
+  min-height: clamp(200px, 55vh, 720px);
 }
 
 /* 本地 EPUB: 正文排版以原书 CSS 为准(原书规则随章节内联, 在 DOM 中位于本组件
