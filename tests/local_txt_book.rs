@@ -347,7 +347,7 @@ async fn txt_import_saves_book_index_and_content_for_server_bookshelf() {
         std::fs::remove_dir_all(&storage_dir).unwrap();
     }
     let service = reader_rust::service::local_txt_book::LocalTxtBookService::new(&storage_dir);
-    let bytes = "第1章 开始\n这里是第一章内容。\n第二章 后来\n第二章内容。".as_bytes();
+    let bytes = "第1章 开始\n这里是第一章内容。\n第二章 后来\n这里是第二章内容。".as_bytes();
 
     let book = service
         .import_txt_book("alice", "测试小说.txt", bytes)
@@ -369,7 +369,9 @@ async fn txt_import_saves_book_index_and_content_for_server_bookshelf() {
     assert_eq!(chapters.len(), 2);
     assert_eq!(chapters[0].title, "第1章 开始");
     assert_eq!(chapters[1].title, "第二章 后来");
-    assert_eq!(content.trim(), "第二章内容。");
+    // 注意: 正文不能写成 "第二章内容。" —— 导入用的默认目录规则会把行首
+    // "第二章" 当成章节标题, 整本会被多切出一章。正文断言以实际输入为准。
+    assert_eq!(content.trim(), "这里是第二章内容。");
 
     let _ = std::fs::remove_dir_all(storage_dir);
 }
