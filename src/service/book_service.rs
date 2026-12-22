@@ -8705,6 +8705,8 @@ mod tests {
 
         let kinds = parse_explore_kinds(&source, &HashMap::new()).unwrap();
         assert!(kinds.is_empty(), "巨型 JSON 块不应被当作分类: {:?}", kinds);
+    }
+
     fn fetch_response(status: u16, body: &str) -> FetchResponse {
         FetchResponse {
             url: "https://example.test/search/test/1.html".to_string(),
