@@ -6746,7 +6746,7 @@ impl BookService {
         // 聚合目录把章节负载与评论脚本内嵌在 data URL 里。旧版 java.put/get 与
         // getCookie 实现可能缓存不完整 URL，因此该协议的目录只重建一次（v3）；
         // 普通目录继续沿用 v2 缓存，保证离线回退可用（内容文件不受影响）。
-        let (url, options) = split_url_options(toc_url);
+        let (url, options) = crate::crawler::url_analyzer::split_url_options(toc_url);
         let aggregate_catalog = url.starts_with("data:")
             && options
                 .and_then(|options| serde_json::from_str::<serde_json::Value>(options).ok())
