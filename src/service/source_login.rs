@@ -29,8 +29,18 @@ fn string(value: &Value) -> String {
 }
 
 fn evaluate(source: &BookSource, code: &str, values: &Map<String, Value>) -> anyhow::Result<String> {
-    let bindings = HashMap::from([("result".to_string(), Value::Object(values.clone())), ("isLongClick".to_string(), Value::Bool(false))]);
-    eval_js_with_bindings(code, "", &source.book_source_url, &bindings)
+    let bindings = HashMap::from([
+        ("isLongClick".to_string(), Value::Bool(false)),
+        // legado 登录表单的 result 是 Java Map，脚本会调用 result.get(...)。
+        (
+            "result".to_string(),
+            crate::parser::js::map_binding(&Value::Object(values.clone())),
+        ),
+    ]);
+    // 登录界面没有书籍上下文，脚本中的 book 应为 null。
+    crate::parser::js::with_book_absent(|| {
+        eval_js_with_bindings(code, "", &source.book_source_url, &bindings)
+    })
 }
 
 /// Gson LENIENT 风格的宽容 JSON 预处理：给不带引号的对象 key 补引号。
@@ -202,7 +212,7 @@ pub fn run(source: &BookSource, action: Option<&str>, supplied_values: Option<Ma
     take_js_logs();
     take_login_effects();
     take_show_browser_request();
-    take_browser_cancelled();
+    crate::service::source_browser::reset_browser_state();
     let context = source_http_context(&source.book_source_url)?;
     let session = context.session;
     let mut values = supplied_values.unwrap_or_else(|| session.get("loginForm").or_else(|| session.get("loginInfo"))

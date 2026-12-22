@@ -98,6 +98,7 @@ fn reveal(window: &tauri::WebviewWindow, state: &RevealState) {
     reader_rust::api::commands::window::reapply_window_opacity(window);
     let _ = window.show();
     let _ = window.set_focus();
+    reader_rust::api::commands::window::force_full_redraw(window);
 }
 
 /// 显示主窗口前先恢复 WebView2 的正常内存级别。
@@ -321,7 +322,19 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
     // 只有 Windows 支持自定义 profile 目录; macOS/Linux 的等价开关是另一种 API,
     // 那边本来就按 identifier 分开, 不需要改。
     #[cfg(target_os = "windows")]
-    let window = window.data_directory(paths.webview_data.clone());
+    let window = window
+        .data_directory(paths.webview_data.clone())
+        // 关闭非必要 Edge 后台子系统，收敛缓存与 V8 堆体积。
+        .additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-sync \
+             --disable-domain-reliability \
+             --disable-default-apps \
+             --disk-cache-size=16777216 \
+             --js-flags=--optimize-for-size",
+        );
     let window = window
         .center()
         // 先不显示。Tauri 默认为 visible(true), 于是窗口在 WebView2 尚未渲染出
@@ -488,6 +501,21 @@ fn start(app: &mut App, paths: &portable::Paths) -> anyhow::Result<()> {
         window.on_window_event(move |event| {
             if matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
                 persist_window_state(&app_handle, &tracked, false);
+            }
+        });
+    }
+
+    // 主窗口销毁时关闭残留的后台网页窗口，避免进程无法退出。
+    {
+        let app_handle = app.handle().clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                let app_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    reader_rust::api::commands::book_source::shutdown_background_webviews(
+                        &app_handle,
+                    );
+                });
             }
         });
     }

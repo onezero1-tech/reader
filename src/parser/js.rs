@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// 「配置错误」标记：算法名 / 模式 / 密钥长度这类**写错了就永远算不出来**的
@@ -67,22 +67,30 @@ fn crypt_config_message(err: &anyhow::Error) -> Option<String> {
 /// 进程内存 KV: `cache.putMemory` / `java.putCache` / `kv_put` 等, 重启即失。
 static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_KV_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
-const JS_KV_CAP: usize = 2048;
+const JS_KV_CAP: usize = 512;
 const JS_KV_MAX_VALUE_BYTES: usize = 1024 * 1024;
+/// 进程内存 KV 总字节上限，防止书源把大量整页 HTML 塞进内存缓存后长期不释放。
+const JS_KV_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// 持久 KV: `cache.put`、`source/book/chapter.putVariable` 等, 落盘到 `{storage}/js_store.json`。
 static JS_STORE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(load_js_store()));
 static JS_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JS_DEFAULT_HTTP: OnceLock<HttpClient> = OnceLock::new();
 static JS_FALLBACK_HTTP: Lazy<HttpClient> = Lazy::new(|| HttpClient::new(30, None).expect("JS HTTP client"));
-static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("JS HTTP runtime"));
+static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("JS HTTP runtime"));
 /// 组装好的 jsLib 源码, 按 jsLib 文本 md5 缓存; `Some(Instant)` 表示含下载失败项, 到期后重试。
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, (String, Option<Instant>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static JS_LIB_CACHE_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+const JS_LIB_CACHE_CAP: usize = 32;
 const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 // Signature helpers can nest JS and Rust crypto calls beyond QuickJS's 256 KiB
 // default. Keep the limit below the native worker thread's stack allocation.
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
+/// QuickJS GC 触发阈值（2 MiB），避免缓存上下文在高频解析后堆持续膨胀。
+const JS_GC_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// WebView UA，与请求 UA 保持区分。
+const WEBVIEW_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
 /// blocking client 只能在无 tokio runtime 的线程上构建/使用, 所有访问都走 `run_blocking_http`。
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
@@ -90,6 +98,8 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .gzip(true)
         .brotli(true)
         .deflate(true)
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         // 与书源 client（`crawler::http_client`）保持同一套 TLS 策略：
         // 不校验证书与主机名（legado `HttpHelper.kt` 的 unsafeTrustManager）。
         // jsLib 常托管在与源站同一批小站上，自签名/过期证书很常见。
@@ -158,12 +168,18 @@ thread_local! {
     /// 与 `source.getKey()` 的书源地址不是一回事）。
     static ACTIVE_BOOK_URL: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_BOOK_CTX: RefCell<Option<JsBookContext>> = const { RefCell::new(None) };
+    /// 标记当前脚本无书籍上下文，此时 book 为 null。
+    static BOOK_ABSENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static JS_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_HTTP: RefCell<Option<SourceHttpContext>> = const { RefCell::new(None) };
     static ACTIVE_SEARCH: RefCell<Option<(String, i32)>> = const { RefCell::new(None) };
+    /// 搜索/发现页条目字段求值期间的 book.bookUrl 暂存。
+    static BOOK_SCRATCH: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     static LOGIN_EFFECTS: RefCell<LoginEffects> = RefCell::new(LoginEffects::default());
     /// `java.getStrResponse()`: 最近一次 HTTP 请求的响应信封。
     static LAST_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 当前校验请求的响应信封，避免被脚本内部请求覆盖。
+    static BASE_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
     /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -229,6 +245,11 @@ pub fn take_login_effects() -> LoginEffects {
 /// loginCheckJs 在执行前用当前响应初始化这个槽位（legado 语义）。
 pub fn set_last_response(raw: &str) {
     LAST_RESPONSE.with(|cell| cell.replace(Some(raw.to_string())));
+}
+
+/// 在指定响应上下文中执行 `f`（loginCheckJs 专用）。
+pub fn with_base_response<T>(raw: &str, f: impl FnOnce() -> T) -> T {
+    with_thread_local(&BASE_RESPONSE, Some(raw.to_string()), f)
 }
 
 fn cookie_tag_url(tag: &str) -> Option<url::Url> {
@@ -307,9 +328,33 @@ pub fn with_book_url<T>(book_url: Option<&str>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_URL, book_url.map(|value| value.to_string()), f)
 }
 
+/// 开启一轮 book.bookUrl 暂存作用域。
+pub fn with_book_scratch_scope<T>(f: impl FnOnce() -> T) -> T {
+    let previous = BOOK_SCRATCH.with(|cell| cell.replace(Some(None)));
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    BOOK_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = previous;
+    });
+    match output {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// 设置 JS `book` / `chapter` / `title` 上下文后执行 f。
 pub fn with_book_context<T>(ctx: Option<JsBookContext>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_CTX, ctx, f)
+}
+
+/// 在无书籍上下文中执行，脚本中的 book 为 null。
+pub fn with_book_absent<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { BOOK_ABSENT.with(|cell| cell.set(self.0)); }
+    }
+    let previous = BOOK_ABSENT.with(|cell| cell.replace(true));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// 当前线程 JS 上下文的可跨线程快照。
@@ -407,12 +452,55 @@ fn load_js_store() -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+const STORE_EXPIRY_PREFIX: &str = "\u{1}exp:";
+
+fn store_expiry_key(key: &str) -> String {
+    format!("{STORE_EXPIRY_PREFIX}{key}")
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn store_get(key: &str) -> Option<String> {
-    JS_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned()
+    let now = now_millis();
+    let (value, expired) = {
+        let map = JS_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = map
+            .get(&store_expiry_key(key))
+            .and_then(|raw| raw.parse::<i64>().ok());
+        if deadline.is_some_and(|deadline| deadline != 0 && deadline <= now) {
+            (None, true)
+        } else {
+            (map.get(key).cloned(), false)
+        }
+    };
+    if expired {
+        let expiry = store_expiry_key(key);
+        store_write(|map| {
+            map.remove(key);
+            map.remove(&expiry);
+        });
+    }
+    value
+}
+
+fn store_put_with_ttl(key: String, value: String, ttl_seconds: Option<i64>) {
+    store_write(|map| {
+        map.insert(key.clone(), value);
+        let expiry = store_expiry_key(&key);
+        match ttl_seconds {
+            Some(seconds) if seconds != 0 => {
+                map.insert(expiry, (now_millis() + seconds.saturating_mul(1000)).to_string());
+            }
+            _ => {
+                map.remove(&expiry);
+            }
+        }
+    });
 }
 
 /// Source-script reading preferences for this book. Merge these into a Book's
@@ -468,9 +556,14 @@ fn memory_put(key: String, value: String) {
         }
     }
     order.push_back(key);
-    while order.len() > JS_KV_CAP {
+    let mut total_bytes: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
+    while order.len() > JS_KV_CAP || (total_bytes > JS_KV_MAX_TOTAL_BYTES && order.len() > 1) {
         if let Some(oldest) = order.pop_front() {
-            map.remove(&oldest);
+            if let Some(removed) = map.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(oldest.len() + removed.len());
+            }
+        } else {
+            break;
         }
     }
 }
@@ -583,6 +676,16 @@ pub fn elements_binding(values: &[serde_json::Value]) -> JsonValue {
     ))
 }
 
+/// legado Java `Map` 语义绑定（登录面板的 `result` 支持 `get/put/...`）。
+pub const MAP_BINDING_PREFIX: &str = "@map:";
+
+pub fn map_binding(value: &JsonValue) -> JsonValue {
+    JsonValue::String(format!(
+        "{MAP_BINDING_PREFIX}{}",
+        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+    ))
+}
+
 pub fn eval_js_with_bindings(
     script: &str,
     input: &str,
@@ -620,6 +723,7 @@ pub fn eval_explore_kinds(
     source_key: &str,
     info_map: &HashMap<String, String>,
 ) -> anyhow::Result<String> {
+    LAST_RESPONSE.with(|cell| cell.replace(None));
     let mut bindings = HashMap::new();
     bindings.insert(
         "infoMap".to_string(),
@@ -1349,15 +1453,23 @@ const JS_PRELUDE: &str = r#"(function (g) {
   var evaluatingHeaders = false;
   // 去掉 legado 的 URL option 尾巴(`地址,{"headers":{…}}`), 只留纯地址。
   // 用于记录"原始请求地址", 与宿主回的最终地址比较以判断重定向。
+  //
+  // 逐个逗号检查后面是否为合法的 JSON 对象配置。
   function stripUrlOption(url) {
     var text = S(url);
-    var idx = text.indexOf(',{');
-    if (idx <= 0) return text;
-    if (text.slice(0, 5) === 'data:') return text;
-    try {
-      if (!JSON.parse(text.slice(idx + 1))) return text;
-    } catch (_e) { return text; }
-    return text.slice(0, idx);
+    // `data:` 地址本身就带逗号（`data:;base64,….`），不能剥。
+    if (!text || text.slice(0, 5) === 'data:') return text;
+    var idx = text.indexOf(',');
+    while (idx > 0) {
+      var rest = text.slice(idx + 1).trim();
+      if (rest.charAt(0) === '{') {
+        try {
+          if (JSON.parse(rest)) return text.slice(0, idx).trim();
+        } catch (_e) {}
+      }
+      idx = text.indexOf(',', idx + 1);
+    }
+    return text;
   }
   function requestHeaders(extra) {
     var raw = headerJson(extra);
@@ -1780,7 +1892,8 @@ const JS_PRELUDE: &str = r#"(function (g) {
   /// 有内联 `html` 的仍用面板：那是书源自己拼好的内容（`data:text/html` 快照、
   /// 播放器页），放进窗口反而丢掉「与规则同源」的上下文。
   J.startBrowser = function (u, title, html) {
-    var target = S(u);
+    // 打开窗口前去掉 URL 附加配置。
+    var target = stripUrlOption(u);
     var hasHtml = html !== undefined && html !== null && String(html) !== '';
     if (!hasHtml && /^https?:\/\//i.test(target)) {
       try {
@@ -1794,33 +1907,23 @@ const JS_PRELUDE: &str = r#"(function (g) {
     return true;
   };
   J.startBrowserAwait = function (u, title, refetchAfterSuccess, html) {
-    var target = S(u);
+    var target = stripUrlOption(u);
     var hasHtml = html !== undefined && html !== null && String(html) !== '';
     if (!hasHtml && /^https?:\/\//i.test(target)) {
-      // **必须真的等窗口关闭**再往下跑。
-      //
-      // legado 的 `startBrowserAwait` 是阻塞的：
-      // `SourceVerificationHelp.getVerificationResult` 在
-      // `while (getResult(...) == null) LockSupport.parkNanos(...)` 里一直等，
-      // 直到用户关掉 WebView 才继续。
-      //
-      // 书源就是按这个语义写的 —— 打开登录页 → 等用户登录 → 关窗 → 抓 Cookie。
-      // 早先这里只 `__open_external_window` 就立刻返回空 Resp，下一行立刻去抓
-      // Cookie，抓到的是未登录会话：番茄登录因此永远「保存失败」，诊断页也不
-      // 会出现（yckceo 8054）。
+      // 等待用户关闭窗口后再继续，与 legado 行为一致。
       try {
         var r = JSON.parse(g.__await_external_window(target, S(title)));
+        if (r.unavailable) throw { unavailable: true };
         if (!r.ok) throw new Error(r.error || '网页操作未完成');
         var pageUrl = r.url || target;
-        // `refetchAfterSuccess === false` 表示调用方只要「用户操作完」这个信号，
-        // 不需要重新抓页面正文。默认（true）才回读一次。
+        // `refetchAfterSuccess === false` 时直接返回关窗时采集的页面正文。
         if (refetchAfterSuccess === false) {
-          return Resp(JSON.stringify({ body: '', url: pageUrl, code: 200, headers: {} }));
+          return Resp(JSON.stringify({ body: r.body || '', url: pageUrl, code: 200, headers: {}, isSuccessful: true }));
         }
         return J.connect(pageUrl);
       } catch (_e) {
-        // 没有等待通道（未在登录上下文中）时退回「打开即返回」，
-        // 至少页面能给用户看到。
+        // 仅在没有等待通道时退回「打开即返回」，失败结果需交回脚本。
+        if (!(_e && _e.unavailable)) throw _e;
         try {
           g.__open_external_window(target, S(title));
           return Resp(JSON.stringify({ body: '', url: target, code: 200, headers: {} }));
@@ -1829,8 +1932,18 @@ const JS_PRELUDE: &str = r#"(function (g) {
     }
     var r = JSON.parse(g.__await_browser(target, S(title), hasHtml ? String(html) : ''));
     if (!r.ok) throw new Error(r.error);
+    // 内联 HTML 等待完成后直接返回当前文档，不再抓取同源 URL。
+    if (hasHtml) {
+      return Resp(JSON.stringify({
+        body: (r.page && r.page.body) || String(html),
+        url: (r.page && r.page.url) || target,
+        code: 200,
+        headers: {},
+        isSuccessful: true
+      }));
+    }
     if (refetchAfterSuccess !== false) return J.connect(r.page.url || target);
-    return Resp(JSON.stringify({ body: r.page.body, url: r.page.url || target, code: 200, headers: {} }));
+    return Resp(JSON.stringify({ body: r.page.body, url: r.page.url || target, code: 200, headers: {}, isSuccessful: true }));
   };
   // legado 浏览器族兼容别名: startBrowserDp(url, title[, w, h]) 与
   // showReadingBrowser(url, title)（段评页）签名与 startBrowser 兼容。
@@ -2350,17 +2463,27 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 脚本抛 "not a function", 整条 chapterList 直接失败 → 目录 0 章。
   // 方法定义成**不可枚举**, 避免 `JSON.stringify` / `for..in` 把函数当字符项。
   function javaStringProto() {
+    var nativeReplaceAll = String.prototype.replaceAll;
+    // 原生 JS 的字符串参数按字面量匹配；书源也会把属性值当 Java String 传正则。
+    // 字面量命中时走原生，未命中且参数像正则/带 $1 时再按 Java 正则兜底。
+    function looksLikeJavaRegex(pattern, replacement) {
+      if (/\$[0-9<]/.test(replacement)) return true;
+      if (/\\([dDwWsSbBux]|[.*+?()\[\]{}|^$\/-])/.test(pattern)) return true;
+      return /\[[^\]]*\]|\([^)]*\)|\.\*|\.\+|\|[^|]|\{[0-9]+,?[0-9]*\}/.test(pattern);
+    }
     var proto = {
       isEmpty: function () { return String(this).length === 0; },
       length: function () { return String(this).length; },
-      // Java `String.replaceAll(regex, repl)`: 第一个参数是**正则**。
-      // 原生 replaceAll 传字符串时按字面量匹配, 与 Java 语义不同, 这里补包装;
-      // 传 RegExp 时仍走原生(书源里两种写法都出现过)。
       replaceAll: function (pattern, replacement) {
+        var text = String(this), repl = S(replacement);
         if (pattern !== null && typeof pattern === 'object' && typeof pattern.test === 'function') {
-          return String(this).replace(pattern, S(replacement));
+          return nativeReplaceAll ? nativeReplaceAll.call(text, pattern, repl) : text.replace(pattern, repl);
         }
-        return String(this).replace(new RegExp(S(pattern), 'g'), S(replacement));
+        var needle = S(pattern);
+        if (text.indexOf(needle) >= 0 || !looksLikeJavaRegex(needle, repl)) {
+          return nativeReplaceAll ? nativeReplaceAll.call(text, needle, repl) : text.split(needle).join(repl);
+        }
+        return text.replace(new RegExp(needle, 'g'), repl);
       },
       replaceFirst: function (pattern, replacement) {
         if (pattern !== null && typeof pattern === 'object' && typeof pattern.test === 'function') {
@@ -2911,7 +3034,12 @@ const JS_PRELUDE: &str = r#"(function (g) {
 
   g.cache = {
     get: function (k) { return g.__store_get(S(k)); },
-    put: function (k, v) { g.__store_put(S(k), S(v)); return v; },
+    put: function (k, v, saveSeconds) {
+      var ttl = saveSeconds === undefined || saveSeconds === null ? 0 : Number(saveSeconds);
+      if (!isFinite(ttl) || ttl === 0) g.__store_put(S(k), S(v));
+      else g.__store_put_ttl(S(k), S(v), Math.trunc(ttl));
+      return v;
+    },
     'delete': function (k) { g.__store_del(S(k)); },
     getFile: function (k) { return g.__store_get('file:' + S(k)); },
     putFile: function (k, v) { g.__store_put('file:' + S(k), S(v)); return v; },
@@ -3012,10 +3140,14 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // legado: source.login() 用已保存的登录信息重跑登录脚本。
   // 这里登记一个 effect, 由宿主(loginCheckJs 流程)真正执行 loginUrl。
   src.login = function () { g.__login_request(); return true; };
+  // 校验期间使用当前响应，否则回退到最近一次响应。
+  function currentResponse() { return g.__base_response(); }
   J.getStrResponse = function (url, method, body, headers) {
-    // 无参: 返回最近一次请求的响应(StrResponse 语义); 带参: 直接发一次请求。
-    if (arguments.length === 0) return Resp(g.__last_response());
-    if (arguments.length === 1 && typeof url === 'string') return Resp(g.__last_response());
+    // 无地址参数时返回当前响应。
+    if (arguments.length === 0) return Resp(currentResponse());
+    if (url === undefined || url === null || S(url).trim() === '') return Resp(currentResponse());
+    // 单个非地址参数沿用老语义：那是 `jsStr`（要执行的脚本），不是地址。
+    if (arguments.length === 1 && typeof url === 'string') return Resp(currentResponse());
     var m = S(method || 'GET').toUpperCase();
     var h = headers == null ? '' : (typeof headers === 'string' ? headers : JSON.stringify(headers));
     return Resp(g.__http(m, S(url), body == null ? '' : S(body), requestHeaders(h)));
@@ -3026,12 +3158,11 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 缺这几个属性会直接抛 "cannot read property 'xxx' of undefined", 整个
   // loginCheckJs 失败, 正文就再也加载不出来。
   //
-  // 取值来源是"最近一次请求的响应"里的 url: 宿主在执行前已用当前响应初始化了
-  // 那个槽位(见 `apply_login_check_js`), 因此与 legado 的语义一致。
+  // 当前响应地址不会被脚本内部请求覆盖。
   (function () {
     function currentUrl() {
       try {
-        var raw = JSON.parse(g.__last_response() || '{}');
+        var raw = JSON.parse(g.__base_response() || '{}');
         return S(raw && raw.url);
       } catch (_e) {
         return '';
@@ -3073,26 +3204,41 @@ const JS_PRELUDE: &str = r#"(function (g) {
       g.__store_put(prefix + S(o[keyField]) + ':' + S(k), S(v));
       return true;
     };
-    // legado 的 `book` 是**一个** Book 对象, 贯穿同一本书的所有字段规则:
-    // 书源常在 `name` 里写 `book.bookUrl = …`, 再由 `bookUrl` 规则
-    // (`@js:book.bookUrl`) 读回 —— 搜索结果的详情链接就是这么来的。
-    //
-    // 我们的 JS 上下文按次重建, 直接赋值会随上下文丢失, `bookUrl` 于是恒为空
-    // (表现为搜索结果全部点不进去)。这里把 `book.bookUrl` 的写入落到持久化
-    // 存储, 并在重建时优先读回, 等价于 legado 的跨字段共享。
-    var stateKey = prefix + 'shared:' + S(o[keyField] || 'search');
+    // book.bookUrl 写入使用作用域暂存，避免跨求值残留。
     var initial = S(o[keyField]);
-    try {
-      Object.defineProperty(o, keyField, {
-        get: function () {
-          var stored = g.__store_get(stateKey);
-          return stored === null || stored === undefined || stored === '' ? initial : stored;
-        },
-        set: function (value) { g.__store_put(stateKey, S(value)); },
-        configurable: true,
-        enumerable: true
-      });
-    } catch (_e) {}
+    if (prefix === 'bv:' && keyField === 'bookUrl' && !initial) {
+      var scratchUrl = (function () {
+        var host = g.__book_scratch_get ? g.__book_scratch_get() : null;
+        return host === null || host === undefined ? '' : S(host);
+      })();
+      try {
+        Object.defineProperty(o, keyField, {
+          get: function () {
+            var host = g.__book_scratch_get ? g.__book_scratch_get() : null;
+            return host === null || host === undefined ? scratchUrl : S(host);
+          },
+          set: function (value) {
+            scratchUrl = S(value);
+            if (g.__book_scratch_set) g.__book_scratch_set(scratchUrl);
+          },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_e) {}
+    } else {
+      var stateKey = prefix + 'shared:' + S(o[keyField] || 'search');
+      try {
+        Object.defineProperty(o, keyField, {
+          get: function () {
+            var stored = g.__store_get(stateKey);
+            return stored === null || stored === undefined || stored === '' ? initial : stored;
+          },
+          set: function (value) { g.__store_put(stateKey, S(value)); },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (_e) {}
+    }
     // legado 的 Book/BookChapter 只实现 RuleDataInterface(没有 getKey), 只有
     // BookSource 才有。但插件常做 `book.getKey ? book.getKey() : book.bookUrl` 式探测,
     // 因此按"主键即 bookUrl / 章节 url"补上 —— 与 `source.getKey()`（书源地址）
@@ -3149,6 +3295,9 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 相邻章节"来决定是否抓正文: NaN 落到 default 分支后直接把 result 清空,
   // 表现为"正文解析为空"。这里按 legado 的默认值补 0。
   var bookData = bc.book || {};
+  // 仅当宿主声明无书籍上下文时置为 null，其余场景保留可写对象约定。
+  var hasBook = Object.keys(bookData).length > 0;
+  var bookAbsent = !hasBook && (typeof g.__book_absent === 'function' ? !!g.__book_absent() : false);
   if (bookData.durChapterIndex === undefined || bookData.durChapterIndex === null) {
     bookData.durChapterIndex = 0;
   }
@@ -3165,7 +3314,7 @@ const JS_PRELUDE: &str = r#"(function (g) {
   if (chapterData.title === undefined || chapterData.title === null) {
     chapterData.title = '';
   }
-  g.book = withReadConfig(withVariables(bookData, 'bv:', 'bookUrl'));
+  g.book = bookAbsent ? null : withReadConfig(withVariables(bookData, 'bv:', 'bookUrl'));
   g.chapter = withVariables(chapterData, 'cv:', 'url');
   g.title = S(g.chapter.title);
 })(globalThis);
@@ -3179,7 +3328,10 @@ const JS_PRELUDE: &str = r#"(function (g) {
 struct CachedJsContext {
     /// jsLib 源码的 md5, 用于判断是否需要重建上下文。
     lib_key: String,
+    /// `context` 必须在 `runtime` 之前声明以保证先于 runtime 释放。
     context: Context,
+    runtime: Runtime,
+    eval_count: usize,
 }
 
 thread_local! {
@@ -3187,6 +3339,15 @@ thread_local! {
     /// 当前线程的 eval 嵌套深度。rquickjs 的 `Context::with` 不可重入,
     /// 所以嵌套 eval(例如 `js:` 规则里再调 `java.getString`)必须换用独立上下文。
     static JS_EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 释放当前线程缓存的 QuickJS 上下文（供多源搜索等一次性解析结束后调用）。
+pub fn clear_thread_js_context() {
+    if JS_EVAL_DEPTH.with(|depth| depth.get() == 0) {
+        JS_CONTEXT.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
 }
 
 /// 退出时把嵌套深度减回去。
@@ -3210,6 +3371,7 @@ impl Drop for EvalDepthGuard {
 fn with_reusable_context<T>(
     lib_key: &str,
     _shared_js: &str,
+    large_input: bool,
     f: impl FnOnce(rquickjs::Ctx<'_>, bool) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let nested = JS_EVAL_DEPTH.with(|depth| depth.get() > 0);
@@ -3221,6 +3383,7 @@ fn with_reusable_context<T>(
     if nested {
         let runtime = Runtime::new()?;
         runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+        runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
         let context = Context::full(&runtime)?;
         return context.with(|ctx| f(ctx, true));
     }
@@ -3236,13 +3399,20 @@ fn with_reusable_context<T>(
     let (context, initialize) = match cached {
         Some(context) => (context, false),
         None => {
+            // 先释放旧上下文，避免新旧两份 Runtime 同时占用峰值内存。
+            JS_CONTEXT.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             let runtime = Runtime::new()?;
             runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+            runtime.set_gc_threshold(JS_GC_THRESHOLD_BYTES);
             let context = Context::full(&runtime)?;
             JS_CONTEXT.with(|cell| {
                 *cell.borrow_mut() = Some(CachedJsContext {
                     lib_key: lib_key.to_string(),
                     context: context.clone(),
+                    runtime,
+                    eval_count: 0,
                 });
             });
             (context, true)
@@ -3250,7 +3420,22 @@ fn with_reusable_context<T>(
     };
 
     let result = context.with(|ctx| f(ctx, initialize));
-    if result.is_err() { JS_CONTEXT.with(|cell| { *cell.borrow_mut() = None; }); }
+    if result.is_err() {
+        JS_CONTEXT.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    } else {
+        // 大输入（完整 HTML 页面）或累计多次求值后主动触发 QuickJS GC，
+        // 回收已清空全局引用的字符串/DOM 快照对象。
+        JS_CONTEXT.with(|cell| {
+            if let Some(entry) = cell.borrow_mut().as_mut() {
+                entry.eval_count = entry.eval_count.wrapping_add(1);
+                if large_input || entry.eval_count % 24 == 0 {
+                    entry.runtime.run_gc();
+                }
+            }
+        });
+    }
     result
 }
 
@@ -3331,7 +3516,10 @@ fn eval_js_inner_with_source(
     // 否则规则脚本声明的全局变量会互相可见。同一书源的连续章节仍能命中复用。
     let identity = source_info.http.as_ref().map(|http| http.session.identity.as_str()).unwrap_or(&source_info.url);
     let lib_key = format!("{}\u{1}{}", identity, md5_hex(&shared_js));
-    with_reusable_context(&lib_key, &shared_js, |ctx, initialize| {
+    let large_input = input.map_or(false, |s| s.len() >= 32 * 1024)
+        || binary_input.map_or(false, |b| b.len() >= 32 * 1024)
+        || web_page.map_or(false, |(html, _)| html.len() >= 32 * 1024);
+    with_reusable_context(&lib_key, &shared_js, large_input, |ctx, initialize| {
         let globals = ctx.globals();
         let input_value = input.unwrap_or("");
         let base_url_value = base_url.unwrap_or("");
@@ -3447,6 +3635,12 @@ fn eval_js_inner_with_source(
         globals.set("__login_request", Func::new(|| { LOGIN_EFFECTS.with(|cell| cell.borrow_mut().login = true); }))?;
         globals.set("__last_response", Func::new(|| -> String {
             LAST_RESPONSE.with(|cell| cell.borrow().clone())
+                .unwrap_or_else(|| json!({"body": "", "code": 0, "url": "", "headers": {}}).to_string())
+        }))?;
+        // 当前响应优先使用宿主注入值，否则回退到最近响应。
+        globals.set("__base_response", Func::new(|| -> String {
+            BASE_RESPONSE.with(|cell| cell.borrow().clone())
+                .or_else(|| LAST_RESPONSE.with(|cell| cell.borrow().clone()))
                 .unwrap_or_else(|| json!({"body": "", "code": 0, "url": "", "headers": {}}).to_string())
         }))?;
         globals.set("__binary", Func::new(|op: String, raw: String| -> String {
@@ -3570,6 +3764,9 @@ fn eval_js_inner_with_source(
                         external_window: false,
                         book_source_url,
                         await_panel_id: None,
+                        headless: false,
+                        delay_ms: 0,
+                        headers: Vec::new(),
                     },
                 );
             }),
@@ -3581,6 +3778,9 @@ fn eval_js_inner_with_source(
                 options: None, await_result: true, panel_id: None, external_window: false,
                 book_source_url: Some(active_source().url).filter(|u| !u.trim().is_empty()),
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::await_browser(request) {
                 Ok(page) => json!({"ok":true,"page":page}),
@@ -3592,6 +3792,9 @@ fn eval_js_inner_with_source(
         // 的语义）。书源的典型用法是「打开登录页 → 等用户登录 → 关窗 → 抓 Cookie」，
         // 日志/上传都必须发生在关窗之后。
         globals.set("__await_external_window", Func::new(|url: String, title: String| {
+            if !crate::service::source_browser::browser_handler_available() {
+                return json!({"ok":false,"unavailable":true}).to_string();
+            }
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
@@ -3600,17 +3803,19 @@ fn eval_js_inner_with_source(
                 book_source_url,
                 // 由 `await_external_window` 内部生成并填回，前端据此在关窗时唤醒。
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::await_external_window(request) {
-                Ok(page) => json!({"ok":true,"url":page.url}).to_string(),
+                Ok(page) => json!({"ok":true,"url":page.url,"body":page.body}).to_string(),
                 Err(error) => json!({"ok":false,"error":error}).to_string(),
             }
         }))?;
         globals.set("__open_external_window", Func::new(|url: String, title: String| {
             // 书源地址**必须**带上：前端把它转给 `open_external_window`，
             // 窗口据此套用书源的 UA、按移动/桌面选尺寸、注入已有 Cookie。
-            // 缺了它就退化成「WebView2 默认桌面 UA + 900px 窗口」，移动端 H5
-            // 登录页（书源 8054 的 `fanqienovel.com`）会显示不全且滑不动。
+            // 缺了它，移动端 H5 登录页会退回桌面 UA 和桌面窗口尺寸，显示不全且滑不动。
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
@@ -3618,6 +3823,9 @@ fn eval_js_inner_with_source(
                 await_result: false, panel_id: None, external_window: true,
                 book_source_url,
                 await_panel_id: None,
+                headless: false,
+                delay_ms: 0,
+                headers: Vec::new(),
             };
             match crate::service::source_browser::request_external_window(request.clone()) {
                 Ok(()) => json!({"ok":true}).to_string(),
@@ -3745,6 +3953,23 @@ fn eval_js_inner_with_source(
             "__store_get",
             Func::new(|key: String| -> Option<String> { store_get(&key) }),
         )?;
+        // book.bookUrl 作用域暂存原语。
+        globals.set(
+            "__book_scratch_get",
+            Func::new(|| -> Option<String> {
+                BOOK_SCRATCH.with(|cell| cell.borrow().clone().flatten())
+            }),
+        )?;
+        globals.set(
+            "__book_scratch_set",
+            Func::new(|value: String| {
+                BOOK_SCRATCH.with(|cell| {
+                    if let Some(inner) = cell.borrow_mut().as_mut() {
+                        *inner = Some(value);
+                    }
+                });
+            }),
+        )?;
         // `java.strToBytes` / `java.bytesToStr` 的字符集转换: 输入输出都是字节
         // 序列, 只有宿主能按指定 charset 正确编解码(GBK 等无法用 JS 内置 API 处理)。
         globals.set(
@@ -3765,16 +3990,22 @@ fn eval_js_inner_with_source(
         globals.set(
             "__store_put",
             Func::new(|key: String, value: String| {
-                store_write(|map| {
-                    map.insert(key, value);
-                })
+                store_put_with_ttl(key, value, None)
+            }),
+        )?;
+        globals.set(
+            "__store_put_ttl",
+            Func::new(|key: String, value: String, seconds: i64| {
+                store_put_with_ttl(key, value, Some(seconds))
             }),
         )?;
         globals.set(
             "__store_del",
             Func::new(|key: String| {
+                let expiry = store_expiry_key(&key);
                 store_write(|map| {
                     map.remove(&key);
+                    map.remove(&expiry);
                 })
             }),
         )?;
@@ -3805,6 +4036,11 @@ fn eval_js_inner_with_source(
             "__book_ctx",
             Func::new(move || -> String { book_json.clone() }),
         )?;
+        // 标记脚本是否无书籍上下文。
+        globals.set(
+            "__book_absent",
+            Func::new(|| -> bool { BOOK_ABSENT.with(|cell| cell.get()) }),
+        )?;
 
         let java_obj = Object::new(ctx.clone())?;
         java_obj.set(
@@ -3820,21 +4056,35 @@ fn eval_js_inner_with_source(
             Func::new(|| -> String { JS_DEVICE_ID.clone() }),
         )?;
         java_obj.set("getAndroidId", Func::new(|| -> String { JS_DEVICE_ID.clone() }))?;
-        java_obj.set("getWebViewUA", Func::new(|| -> String { DEFAULT_JS_USER_AGENT.to_string() }))?;
+        // 请求 UA 优先取书源 header。
+        let request_ua = source_info
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_JS_USER_AGENT.to_string());
+        java_obj.set("getUserAgent", Func::new(move || -> String { request_ua.clone() }))?;
+        java_obj.set("getWebViewUA", Func::new(|| -> String { WEBVIEW_JS_USER_AGENT.to_string() }))?;
         // deviceID is an iOS capability probe in shared book sources. Exposing
         // it here would select iOS-only paragraph-comment markup on desktop.
-        // Legado 书源常用 `java.getContent()` 取当前页面内容(等同全局 `input`)
-        let content_input = input_value.to_string();
-        java_obj.set(
-            "getContent",
-            Func::new(move || -> String { content_input.clone() }),
-        )?;
-        // Legado 书源常用 `result` 变量, 此处返回当前页面内容(与全局 result 一致)
-        let result_input = input_value.to_string();
-        java_obj.set(
-            "getResult",
-            Func::new(move || -> String { result_input.clone() }),
-        )?;
+        // Legado 书源常用 `java.getContent()` / `java.getResult()` 取当前页面内容(等同全局 `input`)。
+        // 两者共享同一份 `Rc<RefCell<String>>` 并在求值结束时清空释放，避免大 HTML 在缓存上下文中常驻。
+        let raw_input = Rc::new(RefCell::new(input_value.to_string()));
+        {
+            let raw_input = raw_input.clone();
+            java_obj.set(
+                "getContent",
+                Func::new(move || -> String { raw_input.borrow().clone() }),
+            )?;
+        }
+        {
+            let raw_input = raw_input.clone();
+            java_obj.set(
+                "getResult",
+                Func::new(move || -> String { raw_input.borrow().clone() }),
+            )?;
+        }
         // Legado 书源用 `java.ensureGlobalVariable(key, value)` 预置全局变量
         java_obj.set(
             "ensureGlobalVariable",
@@ -4103,6 +4353,39 @@ fn eval_js_inner_with_source(
                     globals.set(key.as_str(), js_value)?;
                     continue;
                 }
+                // `@map:`：登录表单 `result` 按 Java Map 包装，补不可枚举 Map 方法。
+                if let Some(raw) = value.as_str().filter(|raw| raw.starts_with(MAP_BINDING_PREFIX))
+                {
+                    let literal = raw.trim_start_matches(MAP_BINDING_PREFIX);
+                    let encoded = serde_json::to_string(literal).unwrap_or_else(|_| "\"{}\"".to_string());
+                    let js_value = eval_script(
+                        ctx.clone(),
+                        &format!(
+                            "(function () {{\n\
+                             var m = JSON.parse({encoded});\n\
+                             if (!m || typeof m !== 'object') m = {{}};\n\
+                             function def(name, fn) {{\n\
+                               Object.defineProperty(m, name, {{ value: fn, enumerable: false, writable: true, configurable: true }});\n\
+                             }}\n\
+                             function key(k) {{ return k === null || k === undefined ? '' : String(k); }}\n\
+                             function has(k) {{ return Object.prototype.hasOwnProperty.call(m, k); }}\n\
+                             def('get', function (k) {{ k = key(k); return has(k) ? m[k] : null; }});\n\
+                             def('put', function (k, v) {{ k = key(k); var old = has(k) ? m[k] : null; m[k] = v; return old; }});\n\
+                             def('remove', function (k) {{ k = key(k); var old = has(k) ? m[k] : null; delete m[k]; return old; }});\n\
+                             def('containsKey', function (k) {{ return has(key(k)); }});\n\
+                             def('getOrDefault', function (k, d) {{ k = key(k); return has(k) ? m[k] : d; }});\n\
+                             def('size', function () {{ return Object.keys(m).length; }});\n\
+                             def('isEmpty', function () {{ return Object.keys(m).length === 0; }});\n\
+                             def('keySet', function () {{ return Object.keys(m); }});\n\
+                             def('values', function () {{ return Object.keys(m).map(function (k) {{ return m[k]; }}); }});\n\
+                             def('toString', function () {{ return JSON.stringify(m); }});\n\
+                             return m;\n\
+                             }})()"
+                        ),
+                    )?;
+                    globals.set(key.as_str(), js_value)?;
+                    continue;
+                }
                 // `@element:` 前缀: 值是**元素快照**, 必须按 JSoup Element 语义
                 // 包装, 书源才能对它调用 select()/html()/text()/attr()。
                 if let Some(raw) = value
@@ -4140,11 +4423,11 @@ fn eval_js_inner_with_source(
         // 不经过 bindings 参数，thread-local 里登记的控件取值在这里统一注入。
         // 绑定始终存在（可能与 legado 一致的空 map），读不到键时是 undefined。
         // 调用方已显式传 infoMap 绑定时以其为准。
-        let mut injected_explore_info_map = false;
+        // 求值结束后的 transient 清理（见下方）会把 infoMap 一并清掉，
+        // 不会泄漏给同源的下一次脚本求值。
         if !bindings.map(|b| b.contains_key("infoMap")).unwrap_or(false) {
             if let Some(map) = ACTIVE_EXPLORE_INFO_MAP.with(|cell| cell.borrow().clone()) {
                 install_info_map_object(&ctx, &info_map_binding(&map))?;
-                injected_explore_info_map = true;
             }
         }
 
@@ -4221,11 +4504,42 @@ fn eval_js_inner_with_source(
                 _ => String::new(),
             }
         };
-        // 可复用上下文是按书源缓存的：thread-local 注入的 infoMap 属于**单次**
-        // 求值（legado 每次求值都重建绑定），不清掉会泄漏给同源的下一次脚本
-        // —— 例如探索之后的搜索会读到上一次的筛选取值。
-        if injected_explore_info_map {
-            let _ = eval_script(ctx.clone(), "try { delete globalThis.infoMap } catch (e) {} undefined");
+        // 清理本次求值挂在全局的大对象，保留 prelude/compat 与 jsLib 定义供复用。
+        // thread-local 注入的 infoMap 属于单次求值，也在 transient 列表里一并清掉，
+        // 否则会泄漏给同源的下一次脚本（例如探索之后的搜索会读到上一次的筛选取值）。
+        {
+            let mut buf = rule_input.borrow_mut();
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        {
+            let mut buf = raw_input.borrow_mut();
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        let undef = Value::new_undefined(ctx.clone());
+        for transient in [
+            "input",
+            "result",
+            "__inputSnapshot",
+            "__result",
+            "java",
+            "source",
+            "cookie",
+            "infoMap",
+            "rssArticle",
+            "__rule_get",
+            "__rule_set_content",
+            "__source_info",
+            "__book_ctx",
+            "__http",
+            "__http_bytes",
+            "__connect",
+            "__connect_all",
+            "document",
+            "chapters",
+        ] {
+            let _ = globals.set(transient, undef.clone());
         }
         Ok(result)
     }).map_err(|err| { push_js_log(format!("[脚本] {err}")); err })
@@ -5144,16 +5458,33 @@ fn active_js_lib_script() -> String {
         .cloned()
     {
         if retry_at.map_or(true, |at| Instant::now() < at) {
+            let mut order = JS_LIB_CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = order.iter().position(|k| k == &cache_key) {
+                order.remove(pos);
+            }
+            order.push_back(cache_key);
             return cached;
         }
     }
 
     let (compiled, complete) = compile_js_lib(&js_lib);
     let retry_at = (!complete).then(|| Instant::now() + JS_LIB_RETRY_AFTER);
-    JS_LIB_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_key, (compiled.clone(), retry_at));
+    {
+        let mut cache = JS_LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = JS_LIB_CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.insert(cache_key.clone(), (compiled.clone(), retry_at)).is_some() {
+            if let Some(pos) = order.iter().position(|k| k == &cache_key) {
+                order.remove(pos);
+            }
+        }
+        order.push_back(cache_key);
+        while cache.len() > JS_LIB_CACHE_CAP {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+    }
     compiled
 }
 
@@ -5879,7 +6210,7 @@ fn js_request_with_bytes(
         } else if raw_response {
             crate::crawler::http_client::build_raw_source_client(http.timeout_secs, http.proxy.as_deref(), http.session.cookies.clone())?
         } else if !follow_redirects {
-            http.client_no_redirect.clone()
+            http.client_no_redirect()?
         } else { http.client };
         // 面板请求(浏览器 `fetch` 过桥的那些)只压单次超时, 不重建 client:
         // 面板首屏会并发几十个头像, 每次新建 reqwest::Client 就得重做一轮 TLS
@@ -5896,6 +6227,9 @@ fn js_request_with_bytes(
         } else {
             JS_HTTP_RUNTIME.block_on(http.session.request(&client, spec, concurrent_rate.as_deref()))?
         };
+        if !panel_request {
+            http.session.trust_host_root(&response.url);
+        }
         // `StrResponse.callTime()` 的耗时口径：legado 在 `getStrResponse` 里包的是
         // **整个请求**（建连 + 读完 body），见 `AnalyzeUrl.kt` 的
         // `connectionTime = System.currentTimeMillis() - startTime`。
@@ -6050,6 +6384,62 @@ pub fn put_panel_cache(source_url: &str, key: &str, value: &str) {
     store_write(|map| {
         map.insert(format!("sp:{source_url}:{key}"), value.to_string());
     });
+}
+
+pub fn explore_kinds_cache_get(key: &str) -> Option<String> {
+    store_get(&format!("explore-kinds:{key}"))
+}
+
+pub fn explore_kinds_cache_put(key: &str, value: &str) {
+    store_put_with_ttl(format!("explore-kinds:{key}"), value.to_string(), None);
+}
+
+pub fn last_response_is_cloudflare_challenge() -> bool {
+    let Some(raw) = LAST_RESPONSE.with(|cell| cell.borrow().clone()) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<JsonValue>(&raw) else {
+        return false;
+    };
+    let body = value.get("body").and_then(JsonValue::as_str).unwrap_or_default().to_ascii_lowercase();
+    let code = value.get("code").and_then(JsonValue::as_u64).unwrap_or(0);
+    let header_challenge = value
+        .get("headers")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|headers| {
+            headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("cf-mitigated")
+                    && value.as_str().unwrap_or_default().to_ascii_lowercase().contains("challenge")
+            })
+        });
+    if header_challenge {
+        return true;
+    }
+    if [
+        "<title>just a moment",
+        "<title>请稍候",
+        "<title>请稍等",
+        "<title>attention required",
+        "<title>checking your browser",
+        "<title>security verification",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
+    {
+        return true;
+    }
+    if matches!(code, 0 | 403 | 429 | 503) {
+        return [
+            "window._cf_chl_opt",
+            "/cdn-cgi/challenge-platform/",
+            "cf-browser-verification",
+            "verifying you are human",
+            "checking if the site connection is secure",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker));
+    }
+    false
 }
 
 /// Remove persistent JS variables owned by a book or one of its chapters.
@@ -7644,6 +8034,177 @@ mod tests {
             .unwrap()
         });
         assert_eq!(out, b"65|133".to_vec());
+    }
+
+    /// 无书籍上下文时 book 应为 null。
+    #[test]
+    fn book_is_null_when_host_declares_no_book() {
+        let out = with_book_absent(|| {
+            eval_js(
+                "JSON.stringify({defined: typeof book !== 'undefined', truthy: !!book, isNull: book === null})",
+                "",
+                "",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"defined": true, "truthy": false, "isNull": true}),
+            "登录界面里的 book 必须是 null: {out}"
+        );
+
+        // 非登录场景保留 book 可写暂存约定。
+        let scratch = eval_js(
+            "book.bookUrl = 'data:;base64,AAAA'; JSON.stringify({truthy: !!book, url: book.bookUrl})",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scratch).unwrap(),
+            json!({"truthy": true, "url": "data:;base64,AAAA"}),
+            "非登录场景要保留可写暂存语义: {scratch}"
+        );
+
+        let context = JsBookContext {
+            book: json!({"bookUrl": "https://fixture.test/book/demo"}),
+            chapter: json!({}),
+        };
+        let out = with_book_context(Some(context), || {
+            eval_js(
+                "JSON.stringify({truthy: !!book, url: book.bookUrl, hasVariableApi: typeof book.getVariable})",
+                "",
+                "",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"truthy": true, "url": "https://fixture.test/book/demo", "hasVariableApi": "function"}),
+            "书籍上下文里 book 仍要是完整对象: {out}"
+        );
+    }
+
+    /// 请求 UA 与 WebView UA 应保持不同。
+    #[test]
+    fn java_user_agent_is_distinct_from_webview_ua() {
+        let out = eval_js(
+            "JSON.stringify({uaType: typeof java.getUserAgent(), \
+              ua: java.getUserAgent(), \
+              webview: java.getWebViewUA(), \
+              differs: java.getUserAgent() !== java.getWebViewUA()})",
+            "",
+            "",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["uaType"], "string");
+        assert_eq!(value["differs"], true, "两个 UA 必须不同: {out}");
+        assert!(
+            value["ua"].as_str().unwrap().contains("Win"),
+            "请求 UA 应保持桌面标识: {out}"
+        );
+    }
+
+    /// `getStrResponse(null, null)` 返回当前响应。
+    #[test]
+    fn get_str_response_with_null_arguments_returns_current_response() {
+        let envelope = json!({
+            "body": r#"{"ok":true}"#,
+            "url": "https://api.example.test/search?page=1",
+            "code": 200,
+            "headers": {}
+        })
+        .to_string();
+        set_last_response(
+            &json!({"body": "首页 HTML", "url": "https://www.example.test/", "code": 200, "headers": {}})
+                .to_string(),
+        );
+        let out = with_base_response(&envelope, || {
+            eval_js(
+                "globalThis.__http = function () { throw new Error('不该发请求') }; \
+                 var r = java.getStrResponse(null, null); \
+                 JSON.stringify({code: r.code(), url: r.url(), body: r.body(), javaUrl: java.url})",
+                "{\"ok\":true}",
+                "https://api.example.test/search?page=1",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "code": 200,
+                "url": "https://api.example.test/search?page=1",
+                "body": "{\"ok\":true}",
+                // 脚本内部换过响应槽位也不该影响 `java.url`。
+                "javaUrl": "https://api.example.test/search?page=1"
+            }),
+            "必须交回当前响应: {out}"
+        );
+    }
+
+    /// `startBrowser` 打开窗口前应剥离地址附加配置。
+    #[test]
+    fn start_browser_strips_url_options() {
+        let out = eval_js(
+            r#"
+            var seen = [];
+            globalThis.__await_external_window = function (u, t) {
+              seen.push(u);
+              return JSON.stringify({ok: true, url: u});
+            };
+            globalThis.__open_external_window = function (u, t) {
+              seen.push(u);
+              return JSON.stringify({ok: true});
+            };
+            var first = java.startBrowserAwait(
+              'https://example.test/login,\n    {"headers": {"User-Agent": "x"}}',
+              '登录账号', false);
+            java.startBrowser('https://example.test/logout, {"headers":{}}', '退出账号');
+            JSON.stringify({seen: seen, code: first.code()})
+            "#,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({
+                "seen": ["https://example.test/login", "https://example.test/logout"],
+                "code": 200
+            }),
+            "URL 附加配置必须被剥离: {out}"
+        );
+    }
+
+    #[test]
+    fn failed_awaited_window_does_not_open_a_second_window() {
+        let out = eval_js(
+            r#"
+            var opened = 0;
+            globalThis.__await_external_window = function () {
+              return JSON.stringify({ok: false, error: "验证尚未完成"});
+            };
+            globalThis.__open_external_window = function () {
+              opened++;
+              return JSON.stringify({ok: true});
+            };
+            var failure = "";
+            try {
+              java.startBrowserAwait("https://example.test/verify", "验证");
+            } catch (e) {
+              failure = String(e && e.message || e);
+            }
+            JSON.stringify({opened: opened, failure: failure});
+            "#,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            json!({"opened": 0, "failure": "验证尚未完成"})
+        );
     }
 }
 

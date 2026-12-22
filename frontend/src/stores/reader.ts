@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, reactive, watch } from 'vue'
+import { ref, shallowRef, computed, reactive, watch } from 'vue'
 import { useAppStore } from './app'
 import { useBookshelfStore } from './bookshelf'
 import { isTauriRuntime } from '../api/transport'
@@ -785,7 +785,7 @@ export const useReaderStore = defineStore('reader', () => {
   const appStore = useAppStore()
   const shelfStore = useBookshelfStore()
   const book = ref<Book | null>(null)
-  const chapters = ref<BookChapter[]>([])
+  const chapters = shallowRef<BookChapter[]>([])
   const currentIndex = ref(0)
   const content = ref('')
   const loading = ref(false)
@@ -1217,20 +1217,35 @@ export const useReaderStore = defineStore('reader', () => {
    *
    *  词表与手机端 legado 一致(见 utils/chinese.js 的说明); 「关闭」档不转换,
    *  因此不需要为它加载这份几十万字的词典。 */
-  const chineseConverters = ref<{
+  const chineseConverters = shallowRef<{
     traditional: (text: string) => string
     simplified: (text: string) => string
+    release?: () => void
   } | null>(null)
   let chineseLoading: Promise<void> | null = null
 
+  function releaseChineseConverterMemory() {
+    chineseConverters.value?.release?.()
+    chineseConverters.value = null
+  }
+
   async function ensureChineseConverterLoaded() {
-    if (config.chineseMode === 'off') return
+    if (config.chineseMode === 'off') {
+      releaseChineseConverterMemory()
+      return
+    }
     if (chineseConverters.value || chineseLoading) return chineseLoading || Promise.resolve()
     chineseLoading = import('../utils/chinese.js')
       .then((module) => {
+        if (config.chineseMode === 'off') {
+          module.releaseChineseConverters?.()
+          chineseConverters.value = null
+          return
+        }
         chineseConverters.value = {
           traditional: module.traditionalized,
           simplified: module.simplified,
+          release: module.releaseChineseConverters,
         }
       })
       .catch(() => {
@@ -1421,11 +1436,8 @@ export const useReaderStore = defineStore('reader', () => {
       }
       if (compiled.kind === 'script') continue
       try {
-        if (compiled.kind === 'regex') {
-          result = result.replace(compiled.regex, compiled.replacement)
-        } else {
-          result = result.replaceAll(compiled.needle, compiled.replacement)
-        }
+        // 字面量规则同样用预编译的渲染文本正则匹配原始正文。
+        result = result.replace(compiled.regex, compiled.replacement)
       } catch (e) {
         if (failures) failures[rule.name] = (e as Error).message
         console.error(`Failed to apply rule: ${rule.name}`, e)
@@ -1578,12 +1590,17 @@ export const useReaderStore = defineStore('reader', () => {
     ).length,
   )
 
-  // 两个档位都要加载转换器: 「简体」档现在也要真的做繁→简(此前它什么都不做)。
-  // 「关闭」档不加载 —— 那份词表本身就有 60KB+1MB, 不需要为不转换的档位付费。
+  // 冷启动停在书架页时 book/content 均为空，不预加载 1.17MB 词表；有书或正文时按需加载。
   watch(
-    () => config.chineseMode,
-    () => {
-      void ensureChineseConverterLoaded()
+    [() => config.chineseMode, () => Boolean(book.value || content.value)],
+    ([mode, active]) => {
+      if (mode === 'off') {
+        releaseChineseConverterMemory()
+        return
+      }
+      if (active) {
+        void ensureChineseConverterLoaded()
+      }
     },
     { immediate: true },
   )
@@ -4730,6 +4747,18 @@ export const useReaderStore = defineStore('reader', () => {
     stopAutoReading()
   }
 
+  /**
+   * 离开阅读页时释放仅阅读态需要的瞬态大对象（预加载章节缓存与 OpenCC Trie 树），
+   * 同时保留 `book` / `currentIndex` / `chapterScrollProgress`，不影响关窗时的进度兜底落盘。
+   */
+  function releaseTransientContent() {
+    preloadedContent.value.clear()
+    preloadingContent.clear()
+    chapterPreloadGeneration += 1
+    content.value = ''
+    releaseChineseConverterMemory()
+  }
+
   /* ─── Panel visibility ─── */
   const activePanel = ref<ReaderPanel>(null)
   const panelParent = ref<ReaderPanel>(null)
@@ -4800,6 +4829,7 @@ export const useReaderStore = defineStore('reader', () => {
     setMsVoice, setMsDialogueVoice, setMsStyle, setMsDialogueStyle, setMsStyleDegree, setMsPitch, setMsVolume, setMsFormat,
     isSpeechPreviewing, isSpeechPreviewLoading, previewSpeech, stopSpeechPreview,
     attachSpeechStreamControls, synthesizeSpeechChunkBlob, releaseTTSResources,
+    ensureChineseConverterLoaded, releaseTransientContent,
     setOpenAISpeechSource, setSpeechApiFormat, setOpenAISpeechBaseUrl, setSpeechProxyUrl, setOpenAISpeechApiKey, setOpenAISpeechModel, setOpenAISpeechVoice, setOpenAISpeechFormat, setOpenAISpeechRequestMode, preloadOpenAITTS,
     displayContent, processContentForDisplay, replaceRulesDegraded, failedScriptRuleCount,
     isAutoScrolling,

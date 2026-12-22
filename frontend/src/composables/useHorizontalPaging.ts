@@ -4,36 +4,15 @@ import type { useReaderStore } from '../stores/reader'
 import { getReaderTextWidth } from '../utils/readerTextWidth'
 import { READER_PAGE_VERTICAL_PADDING_MAX } from '../stores/reader'
 import { parseReaderParagraph } from '../utils/readerParagraphRange'
+import {
+  adjustFitCountForReadableStart,
+  isPunctuationOnlyText,
+} from '../utils/readerPunctuationBoundary'
 
 type ReaderStore = ReturnType<typeof useReaderStore>
 const HORIZONTAL_PAGE_SIDE_PADDING = 24
 const HORIZONTAL_PAGE_MIN_BOTTOM_GUARD = 18
 const HORIZONTAL_PAGE_BOTTOM_GUARD_LINES = 0.5
-const NON_STARTING_PUNCTUATION = new Set([
-  '，',
-  '。',
-  '、',
-  '：',
-  '；',
-  '！',
-  '？',
-  ',',
-  '.',
-  ':',
-  ';',
-  '!',
-  '?',
-  '”',
-  '’',
-  '）',
-  '】',
-  '》',
-  '」',
-  '』',
-])
-const SPLIT_BACKTRACK_BREAKERS = new Set(['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', ' '])
-const PUNCTUATION_ONLY_CHARS = new Set([...NON_STARTING_PUNCTUATION, '“', '‘', '（', '【', '《', '「', '『', '…', '—'])
-const MAX_PUNCTUATION_BACKTRACK = 12
 
 /** 块容器里可以独占一块的原子媒体。 */
 const MEDIA_ELEMENT_SELECTOR = 'img, svg, math, video, audio, iframe, canvas, object, embed'
@@ -431,28 +410,6 @@ export function useHorizontalPaging(
     return paragraph.outerHTML
   }
 
-  function firstVisibleChar(text: string) {
-    return text.trimStart().charAt(0)
-  }
-
-  function isPunctuationOnlyText(text: string) {
-    const value = text.trim()
-    return value.length > 0 && value.length <= 3 && Array.from(value).every((char) => PUNCTUATION_ONLY_CHARS.has(char))
-  }
-
-  function adjustFitCountForReadableStart(text: string[], fitCount: number) {
-    if (fitCount <= 0 || fitCount >= text.length) return fitCount
-    if (!NON_STARTING_PUNCTUATION.has(firstVisibleChar(text.slice(fitCount).join('')))) return fitCount
-
-    const minIndex = Math.max(1, fitCount - MAX_PUNCTUATION_BACKTRACK)
-    for (let idx = fitCount - 1; idx >= minIndex; idx -= 1) {
-      if (SPLIT_BACKTRACK_BREAKERS.has(text[idx])) {
-        return idx + 1
-      }
-    }
-    return Math.max(1, fitCount - Math.min(4, fitCount - 1))
-  }
-
   function extractTextFromHtml(html: string) {
     const wrapper = document.createElement('div')
     wrapper.innerHTML = html
@@ -481,7 +438,10 @@ export function useHorizontalPaging(
     return wrapper.innerHTML
   }
 
-  function mergeOrphanPunctuationPages(sourcePages: string[]) {
+  function mergeOrphanPunctuationPages(
+    sourcePages: string[],
+    canPlacePage: (html: string) => boolean,
+  ) {
     const pendingPages = [...sourcePages]
     const mergedPages: string[] = []
     for (let idx = 0; idx < pendingPages.length; idx += 1) {
@@ -490,12 +450,18 @@ export function useHorizontalPaging(
       if (!hasMedia && isPunctuationOnlyText(text)) {
         const punctuation = text.trim()
         if (mergedPages.length) {
-          mergedPages[mergedPages.length - 1] = appendTextToLastParagraph(mergedPages[mergedPages.length - 1], punctuation)
-          continue
-        }
-        if (idx + 1 < pendingPages.length) {
-          pendingPages[idx + 1] = prependTextToFirstParagraph(pendingPages[idx + 1], punctuation)
-          continue
+          const merged = appendTextToLastParagraph(mergedPages[mergedPages.length - 1], punctuation)
+          // 合并前确认不会把上一页撑破。
+          if (canPlacePage(merged)) {
+            mergedPages[mergedPages.length - 1] = merged
+            continue
+          }
+        } else if (idx + 1 < pendingPages.length) {
+          const merged = prependTextToFirstParagraph(pendingPages[idx + 1], punctuation)
+          if (canPlacePage(merged)) {
+            pendingPages[idx + 1] = merged
+            continue
+          }
         }
       }
       mergedPages.push(page)
@@ -658,11 +624,20 @@ export function useHorizontalPaging(
       constrainBlockMedia(block, pageHeight, lineHeightPx),
     )
 
+    // 宿主需携带 data-v-*，:deep 后代规则才能在测量端命中
+    const measurerHost = document.createElement('div')
+    measurerHost.setAttribute('aria-hidden', 'true')
+    measurerHost.style.display = 'contents'
+    for (const attribute of Array.from(container.attributes)) {
+      if (attribute.name.startsWith('data-v-')) measurerHost.setAttribute(attribute.name, attribute.value)
+    }
     const measurer = document.createElement('div')
     measurer.className = 'chapter-text horizontal-page-content'
     for (const attribute of Array.from(container.attributes)) {
       if (attribute.name.startsWith('data-v-')) measurer.setAttribute(attribute.name, attribute.value)
     }
+    measurer.style.setProperty('--p-spacing', `${config.value.paragraphSpacing}em`)
+    measurer.style.setProperty('--reader-line-height', String(config.value.lineHeight))
     measurer.style.position = 'fixed'
     measurer.style.left = '-99999px'
     measurer.style.top = '0'
@@ -678,8 +653,9 @@ export function useHorizontalPaging(
     measurer.style.fontFamily = currentFontFamily.value || ''
     measurer.style.wordBreak = 'normal'
     measurer.style.overflowWrap = 'break-word'
-    measurer.style.textAlign = 'left'
-    document.body.appendChild(measurer)
+    measurer.style.textAlign = 'justify'
+    measurerHost.appendChild(measurer)
+    document.body.appendChild(measurerHost)
 
     const pages: string[] = []
     let currentParts: string[] = [titleHtml]
@@ -710,7 +686,11 @@ export function useHorizontalPaging(
 
     const buildSegmentStyle = (style: string, isContinuation: boolean, hasMoreText: boolean) => {
       const styleObj = parseInlineStyle(style)
-      if (hasMoreText) delete styleObj['margin-bottom']
+      if (hasMoreText) {
+        delete styleObj['margin-bottom']
+        // 跨页段落的末行按段中行两端对齐。
+        styleObj['text-align-last'] = 'justify'
+      }
       if (isContinuation) delete styleObj['text-indent']
       return buildInlineStyle(styleObj)
     }
@@ -830,9 +810,9 @@ export function useHorizontalPaging(
       pages[0] = `${titleHtml}${pages[0]}`
     }
 
-    const mergedPages = mergeOrphanPunctuationPages(pages)
+    const mergedPages = mergeOrphanPunctuationPages(pages, (html) => !overflows([html]))
 
-    document.body.removeChild(measurer)
+    document.body.removeChild(measurerHost)
     horizontalPages.value = mergedPages
     pagedContentSnapshot = contentSnapshot
     pagedLayoutSignature = layoutSignature

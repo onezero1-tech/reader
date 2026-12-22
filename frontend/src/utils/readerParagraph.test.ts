@@ -216,6 +216,23 @@ describe('splitParagraphsAroundExisting', () => {
     expect(html).toBe(chapter)
   })
 
+  it('splits <br> inside an existing <p> and keeps its spacing/indent classes', () => {
+    const chapter = '<p class="reader-indent" style="margin-bottom: 0.5em;">甲<br>乙<br/>丙</p>'
+    const html = splitParagraphsAroundExisting(chapter, options)
+
+    expect(html.match(/<p[ >]/g)).toHaveLength(3)
+    expect(html).toContain('<p class="reader-indent" style="margin-bottom: 0.5em;">甲</p>')
+    expect(html).toContain('<p class="reader-indent" style="margin-bottom: 0.5em;">丙</p>')
+  })
+
+  it('leaves an existing <p> alone when an inline tag spans the <br>', () => {
+    // 拆开会留下悬空 <b>：宁可让这一整段保持原样，也不能切出坏 HTML。
+    const chapter = '<p>甲<b>乙<br>丙</b></p>'
+    const html = splitParagraphsAroundExisting(chapter, options)
+
+    expect(html).toBe(chapter)
+  })
+
   it('keeps an existing <p> in place instead of moving it to the end', () => {
     const chapter = '甲\n<p style="text-align: center;">署名</p>\n乙'
     const html = splitParagraphsAroundExisting(chapter, options)

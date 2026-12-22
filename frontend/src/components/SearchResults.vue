@@ -101,7 +101,7 @@
     </div>
 
     <BookGrid
-      :books="rankedResults"
+      :books="visibleRankedResults"
       :is-search="true"
       :shelf-book-urls="shelfBookUrls"
       :shelf-book-keys="shelfBookKeys"
@@ -140,6 +140,7 @@ import {
   searchMergeKey,
   shelfMatchKey,
 } from '../utils/searchRank'
+import { SearchPageProgress } from '../utils/searchPageProgress'
 import BookGrid from './BookGrid.vue'
 import BookDetailModal from './BookDetailModal.vue'
 import { showContextMenu } from '../composables/useContextMenu'
@@ -186,8 +187,8 @@ const searchPage = ref(1)
 const hasMorePages = ref(false)
 /** 后端是否还有未扫描的书源（分批续扫时用）。 */
 const hasMoreSources = ref(false)
-/** 当前页（可能分几次扫完书源）是否已经收到过任意结果。 */
-let pageHadResults = false
+/** 当前页（可能分几次扫完书源）是否出现了此前页没有过的书。 */
+const pageProgress = new SearchPageProgress()
 /**
  * 搜索结果的会话缓存。
  *
@@ -256,6 +257,45 @@ const enabledSourceSignature = computed(() => {
   return sourceOptions.value.map((source) => source.bookSourceUrl).join('\n')
 })
 
+const RENDER_BATCH_SIZE = 36
+const SSE_FLUSH_INTERVAL_MS = 100
+
+/** 当前实际挂载到 DOM 的卡片上限，随滚动渐进展开，避免一次渲染上千张封面撑爆内存。 */
+const renderedLimit = ref(RENDER_BATCH_SIZE)
+/** 非响应式合并索引：增量合并 SSE 批次，避免每批都全量重建 Map 和触发排序。 */
+const mergedResultsByKey = new Map<string, SearchBook>()
+let pendingFlushTimer: ReturnType<typeof setTimeout> | null = null
+let pendingFlushAction: (() => void) | null = null
+
+function syncMergedResults(items: SearchBook[]) {
+  mergedResultsByKey.clear()
+  for (const item of items) {
+    mergedResultsByKey.set(searchMergeKey(item), item)
+  }
+}
+
+function clearPendingFlush() {
+  if (pendingFlushTimer !== null) {
+    clearTimeout(pendingFlushTimer)
+    pendingFlushTimer = null
+  }
+  pendingFlushAction = null
+}
+
+function flushPendingResults() {
+  const action = pendingFlushAction
+  clearPendingFlush()
+  action?.()
+}
+
+function scheduleResultsFlush(action: () => void) {
+  pendingFlushAction = action
+  if (pendingFlushTimer !== null) return
+  pendingFlushTimer = setTimeout(() => {
+    flushPendingResults()
+  }, SSE_FLUSH_INTERVAL_MS)
+}
+
 /** 全部命中结果(已完成按书源可用性与相关度过滤排序)。 */
 const rankedResults = computed<SearchBook[]>(() => {
   const enriched = results.value
@@ -274,6 +314,10 @@ const rankedResults = computed<SearchBook[]>(() => {
     })
   return rankSearchResults(enriched, searchKey.value)
 })
+
+const visibleRankedResults = computed<SearchBook[]>(() => (
+  rankedResults.value.slice(0, renderedLimit.value)
+))
 
 /**
  * 拉下一批书源搜索结果。
@@ -296,10 +340,11 @@ function loadMore() {
   }
   if (!hasMorePages.value) return
   searchPage.value += 1
+  hasMorePages.value = false
   // 新的一页必须从第一个书源重新扫: 沿用上一页的 lastIndex 会跳过
   // 新页前面的书源。
   searchLastIndex = -1
-  pageHadResults = false
+  pageProgress.beginPage()
   continueSearchFrom(-1)
 }
 
@@ -312,12 +357,21 @@ function continueSearchFrom(startIndex: number) {
   streamSearch(key, sessionKey, startIndex, searchPage.value)
 }
 
-/** 滚动接近底部时自动续拉，行为对齐 legado 的滚动加载。 */
+/** 滚动接近底部时先展开本地剩余结果，全部展示后再向后端续拉。 */
 function handleResultsScroll() {
   const el = resultsContainerRef.value
-  if (!el || isSearching.value || searchPaused.value) return
+  if (!el) return
   const { scrollTop, scrollHeight, clientHeight } = el
-  if (scrollTop + clientHeight >= scrollHeight - 160) loadMore()
+  if (scrollTop + clientHeight < scrollHeight - 240) return
+  if (renderedLimit.value < rankedResults.value.length) {
+    renderedLimit.value = Math.min(
+      rankedResults.value.length,
+      renderedLimit.value + RENDER_BATCH_SIZE,
+    )
+    return
+  }
+  if (isSearching.value || searchPaused.value) return
+  loadMore()
 }
 
 function closeEventSource() {
@@ -338,6 +392,7 @@ function closeEventSource() {
  */
 function stopSearch() {
   if (!isSearching.value) return
+  flushPendingResults()
   searchGeneration += 1
   closeEventSource()
   shelfStore.isSearching = false
@@ -355,7 +410,7 @@ function stopSearch() {
       // 停止可能发生在“本页已有结果、但剩余书源还没扫完”的中间状态。
       // 此时 hasMorePages 还没到 end 事件更新，仍为 false；但这一页确实
       // 有结果，恢复后继续扫完必须允许进入下一页，否则会卡死在当前页。
-      hasMorePages.value || pageHadResults,
+      hasMorePages.value || pageProgress.hasNewResults,
       hasMoreSources.value,
       true,
     )
@@ -382,8 +437,9 @@ function continueSearch() {
   }
   if (!hasMorePages.value) return
   searchPage.value += 1
+  hasMorePages.value = false
   searchLastIndex = -1
-  pageHadResults = false
+  pageProgress.beginPage()
   continueSearchFrom(-1)
 }
 
@@ -408,6 +464,7 @@ function backToShelf() {
   if (isSearching.value) stopSearch()
   resultsFromCache.value = false
   emit('back')
+  sourceStore.clearSources()
 }
 
 function ensureSearchSelection() {
@@ -443,6 +500,7 @@ function currentSearchSessionKey(key = shelfStore.searchKey): string {
  *  `force = true`（改关键词/改范围/点刷新）：真正发请求，并覆盖缓存。
  */
 function doSearch(key: string, force = false) {
+  clearPendingFlush()
   closeEventSource()
   // 这里的自增只是为了**作废在途回调**（关流前发出去的消息不该再写状态）。
   // 真正的 `generation` 在 `streamSearch()` 里再取一次，两处语义不同，别合并。
@@ -452,15 +510,18 @@ function doSearch(key: string, force = false) {
   hasMorePages.value = false
   hasMoreSources.value = false
   searchPaused.value = false
-  pageHadResults = false
+  renderedLimit.value = RENDER_BATCH_SIZE
+  pageProgress.reset()
 
   if (searchScope.value === 'group' && !selectedGroup.value) {
+    mergedResultsByKey.clear()
     shelfStore.searchResults = []
     shelfStore.isSearching = false
     return
   }
 
   if (searchScope.value === 'source' && !selectedSourceUrl.value) {
+    mergedResultsByKey.clear()
     shelfStore.searchResults = []
     shelfStore.isSearching = false
     return
@@ -471,7 +532,10 @@ function doSearch(key: string, force = false) {
     const cached = searchSessionCache.get(sessionKey)
     if (cached) {
       // 直接复用离开前的结果，用户从阅读页退回时不会又等一次全量搜索。
-      shelfStore.searchResults = cached.results.slice()
+      const restored = cached.results.slice()
+      syncMergedResults(restored)
+      shelfStore.searchResults = restored
+      pageProgress.reset(shelfStore.searchResults)
       resultsFromCache.value = true
       searchPaused.value = Boolean(cached.paused)
       // 断点要在续搜前恢复：`streamSearch` 里每次落库都读它。
@@ -485,7 +549,7 @@ function doSearch(key: string, force = false) {
       // 续搜只覆盖剩余书源: 之前批次已拿到的结果无法从缓存字段区分,
       // 按「有」处理, 避免剩余批次恰好为空时误判整页无结果。
       const resumedMidPage = !cached.complete && !cached.paused && cached.lastIndex >= 0 && hasMoreSources.value
-      pageHadResults = resumedMidPage || hasMorePages.value
+      pageProgress.beginPage(resumedMidPage || hasMorePages.value)
       // 未完成 + 已过保质期：断点续搜没有意义了（那个 key 是对旧书源列表算的，
       // 隔太久书源可能已经增删过），直接按新搜索重跑，别拿过期结果垫底。
       // 用户主动停止的除外 —— 停止是对这轮搜索的明确决定，过期只影响「自动
@@ -498,13 +562,14 @@ function doSearch(key: string, force = false) {
       } else if (expiredAndIncomplete) {
         searchSessionCache.delete(sessionKey)
         resultsFromCache.value = false
+        mergedResultsByKey.clear()
         shelfStore.searchResults = []
         shelfStore.isSearching = true
         searchLastIndex = -1
         searchPage.value = 1
         hasMorePages.value = false
         hasMoreSources.value = false
-        pageHadResults = false
+        pageProgress.reset()
         streamSearch(key, sessionKey, -1, 1)
       } else {
         // 上次还没搜完就离开了（典型：搜索进行中点书进阅读页）。
@@ -526,6 +591,7 @@ function doSearch(key: string, force = false) {
 
   // 走到这里才是真正的重新搜索。
   resultsFromCache.value = false
+  mergedResultsByKey.clear()
   shelfStore.searchResults = []
   shelfStore.isSearching = true
   streamSearch(key, sessionKey, -1, 1)
@@ -573,7 +639,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     complete: boolean,
     lastIndex: number,
     page = searchPage.value,
-    morePages = hasMorePages.value || pageHadResults,
+    morePages = hasMorePages.value || pageProgress.hasNewResults,
     moreSources = hasMoreSources.value,
     paused = searchPaused.value,
   ) => {
@@ -592,35 +658,55 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     )
   }
 
+  const flushBatchToStore = () => {
+    if (generation !== searchGeneration || shelfStore.searchKey !== key) return
+    shelfStore.searchResults = Array.from(mergedResultsByKey.values())
+    commitSession(
+      false,
+      searchLastIndex,
+      searchPage.value,
+      hasMorePages.value || pageProgress.hasNewResults,
+    )
+  }
+
   stream.onmessage = (event) => {
     if (!isCurrentSearch()) return
     try {
       const data = event.data as { data?: SearchBook[]; lastIndex?: number }
       if (data.data && Array.isArray(data.data)) {
-        if (data.data.length > 0) pageHadResults = true
-        const byKey = new Map(shelfStore.searchResults.map((r) => [searchMergeKey(r), r]))
+        let changed = false
         for (const b of data.data) {
+          pageProgress.observe(b)
           if (!isSearchResultRelevant(b, key)) continue
           const mergeKey = searchMergeKey(b)
-          const existing = byKey.get(mergeKey)
+          const existing = mergedResultsByKey.get(mergeKey)
           if (existing) {
-            byKey.set(mergeKey, mergeSearchResult(existing, b))
+            mergedResultsByKey.set(mergeKey, mergeSearchResult(existing, b))
           } else {
-            byKey.set(mergeKey, initializeSearchResult(b))
+            mergedResultsByKey.set(mergeKey, initializeSearchResult(b))
           }
+          changed = true
         }
-        shelfStore.searchResults = Array.from(byKey.values())
-        // 边收边存：中途离开也不至于什么都没有。
         const nextIndex = typeof data.lastIndex === 'number' ? data.lastIndex : searchLastIndex
         // 书源按完成顺序到达, 断点只能前进不能回退。
         searchLastIndex = Math.max(searchLastIndex, nextIndex)
-        commitSession(false, searchLastIndex, searchPage.value, hasMorePages.value || pageHadResults)
+        if (changed) {
+          // 首个批次立刻上屏减少首字等待，后续高频到达的批次合并刷新，
+          // 避免 24 并发源连续触发几十次全量排序与 DOM diff。
+          if (shelfStore.searchResults.length === 0) {
+            clearPendingFlush()
+            flushBatchToStore()
+          } else {
+            scheduleResultsFlush(flushBatchToStore)
+          }
+        }
       }
     } catch { /* skip */ }
   }
 
   stream.addEventListener('end', (event) => {
     if (!isCurrentSearch()) return
+    flushPendingResults()
     const payload = event.data as {
       lastIndex?: number
       hasMore?: boolean
@@ -632,11 +718,10 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     shelfStore.isSearching = false
     stream.close()
     eventSource = null
-    // 单次续拉只覆盖部分书源时, `hasMorePages` 仅代表这一批; 同一页
-    // 可能分多批扫完, 所以只要本页任一批有结果就算“这页还有下一页”。
-    // 与 legado `SearchModel` 的 `hasMore = hasMore || items.isNotEmpty()`
-    // 一致: 搜索结果不做“重复页”推断, 空页才停。
-    hasMorePages.value = pageHadResults || payload?.hasMorePages === true
+    // 同一页可能分多批扫完。只有本页出现了此前没见过的书才继续翻页；
+    // 部分站点会把超出范围的页码钳回第 1 页，若只看“结果非空”就会
+    // 永远重复同一页。这里停止无新增的书页，但不会丢弃任何新结果。
+    hasMorePages.value = pageProgress.hasNewResults
     hasMoreSources.value = payload?.hasMore === true
     // 还有更多（后端分页）时不能标 complete，否则回来不会再续。
     // 「这一页的书源已经全部扫完」就是一个可复用的完整快照；是否还有
@@ -650,6 +735,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
 
   stream.addEventListener('error', () => {
     if (!isCurrentSearch()) return
+    flushPendingResults()
     shelfStore.isSearching = false
     stream.close()
     eventSource = null
@@ -658,6 +744,7 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
 
   stream.onerror = () => {
     if (!isCurrentSearch()) return
+    flushPendingResults()
     shelfStore.isSearching = false
     stream.close()
     eventSource = null
@@ -696,6 +783,8 @@ watch(
       mayUseSessionCache = false
       lastSessionKey = sessionKey
     } else {
+      clearPendingFlush()
+      mergedResultsByKey.clear()
       lastSessionKey = ''
       mayUseSessionCache = true
       searchGeneration += 1
@@ -752,6 +841,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  flushPendingResults()
   // 卸载前补一次落库：虽然每收到一批就写过了，但「最后一批刚 push 完就切走」
   // 这种时刻，响应式赋值与写缓存之间可能还没轮到执行 —— 补这一次能兜住。
   // 此刻仍然 `isSearching` 说明搜索没跑完，标 incomplete 让回来时续搜。
@@ -769,12 +859,13 @@ onUnmounted(() => {
           && !hasMoreSources.value,
         searchLastIndex,
         searchPage.value,
-        hasMorePages.value || pageHadResults,
+        hasMorePages.value || pageProgress.hasNewResults,
         hasMoreSources.value,
         searchPaused.value,
       )
     }
   }
+  mergedResultsByKey.clear()
   searchGeneration += 1
   closeEventSource()
   // 只关流、落会话缓存；封面缓存不动 —— 临时进阅读页还会回来，删了就得整屏重下。
@@ -802,7 +893,7 @@ async function handleAddToShelf(book: Book | SearchBook) {
     return
   }
   try {
-    await saveBook({
+    const saved = await saveBook({
       name: book.name,
       author: book.author,
       bookUrl: book.bookUrl,
@@ -810,7 +901,7 @@ async function handleAddToShelf(book: Book | SearchBook) {
       coverUrl: book.coverUrl,
       sourceCandidates: (book as SearchBook).sourceCandidates,
     })
-    await shelfStore.fetchBooks()
+    shelfStore.applySavedBook(saved)
     appStore.showToast('成功加入书架', 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message, 'error')

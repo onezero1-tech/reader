@@ -29,21 +29,34 @@ impl SourceCookieJar {
     }
 
     pub fn get(&self, url: &Url) -> String {
-        self.store.lock().unwrap_or_else(|e| e.into_inner()).get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ")
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cookies = store.matches(url);
+        // 与手机端 CookieStore 的单域名 Map 一致：同名 Cookie 只保留一个，更具体的作用域优先。
+        cookies.sort_by(|a, b| {
+            let a_suffix = matches!(a.domain, cookie_store::CookieDomain::Suffix(_));
+            let b_suffix = matches!(b.domain, cookie_store::CookieDomain::Suffix(_));
+            b_suffix
+                .cmp(&a_suffix)
+                .then_with(|| a.path.as_ref().len().cmp(&b.path.as_ref().len()))
+        });
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for cookie in cookies {
+            let name = cookie.name();
+            if let Some((_, value)) = pairs.iter_mut().find(|(existing, _)| *existing == name) {
+                *value = cookie.value();
+            } else {
+                pairs.push((name, cookie.value()));
+            }
+        }
+        pairs
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
-    /// 当前 jar 里的全部 Cookie（供注入验证窗口，见
-    /// `book_service::source_session_cookies`）。
-    ///
-    /// `iter_any` 不做域名过滤 —— 这里要的就是「这个源自己的全部会话」，
-    /// 每个书源一个独立 jar，不会串台。
-    ///
-    /// **域级 / host-only 必须区分**：`CookieDomain::as_cow()` 对
-    /// `Suffix(".pili45.com")` 与 `HostOnly("www.pili45.com")` 都返回裸域名，
-    /// 直接拿去注入会把 host-only 的会话泄漏给整个域。这里给 `Suffix` 补回
-    /// 前导点（`CookieRecord.domain` 的约定就是「带点=域级、不带点=host-only」，
-    /// 与 `set_source_window_cookies` / `set_detailed` 一致）。
+    /// 当前 jar 里的全部 Cookie（供注入验证窗口）。
+    /// 保留域级与 host-only 的区别：`Suffix` 补回前导点，host-only 保持裸域名。
     pub fn snapshot(&self) -> Vec<crate::service::webview_cookies::CookieRecord> {
         self.store
             .lock()
@@ -72,21 +85,8 @@ impl SourceCookieJar {
         self.update(url, header, false)
     }
 
-    /// 按**完整作用域**写入一条 cookie（从浏览窗口回收登录态时用）。
-    ///
-    /// 为什么不能复用 [`Self::set`]：那个方法收的是 `Cookie` 头字符串，走
-    /// `CookieStore::parse`，而 `parse` **不解析 `Domain` 属性** ——
-    /// `"a=b; Domain=.example.com; Path=/"` 会把 `Domain=…` 当成值的一部分
-    /// 存进去（实测），cookie 于是被钉成 host-only，只在写入时用的那个 host 上
-    /// 生效。
-    ///
-    /// 这条差异直接表现为「登录窗口里过了 Cloudflare 验证、窗口关掉之后仍然
-    /// 提示未检测到 cf_clearance」：`cf_clearance` 的作用域是 `.pili45.com`，
-    /// 而书源地址是 `https://www.pili45.com` —— host-only 的 `pili45.com`
-    /// cookie **不会**发给 `www.` 子域。
-    ///
-    /// 这里自己构造 `cookie::Cookie` 并调用 `insert_raw`，`Domain` 因此被当作
-    /// 真实作用域处理，与浏览器行为一致。
+    /// 按完整作用域写入一条 Cookie（从浏览窗口回收会话时用）。
+    /// 需要解析 `Domain` 属性，因此不能复用 `set`（`CookieStore::parse` 不解析 Domain）。
     pub fn set_detailed(
         &self,
         name: &str,
@@ -99,16 +99,7 @@ impl SourceCookieJar {
     ) -> anyhow::Result<()> {
         let mut builder = cookie::Cookie::build((name.to_string(), value.to_string()))
             .path(path.to_string());
-        // **只有带前导点才算域级 cookie**（RFC 6265：`Domain=.example.com` 表示
-        // 整域，不带点表示 host-only）。
-        //
-        // `cookie` crate 的 `.domain("example.com")` 会被 `cookie_store` 存成
-        // `CookieDomain::Suffix("example.com")` —— 也就是**整域**生效。若不加
-        // 判断地把任何域名都塞进去，host-only 会话（只在 `www.` 上有效的登录态）
-        // 会被静默升级成整域，泄漏给所有子域。
-        //
-        // 不设 `.domain()` 时，`cookie_store` 按请求 URL 的主机名自动判为
-        // `HostOnly`，正是想要的效果。
+        // 只有带前导点才算域级 Cookie；不带点时由 cookie_store 按请求 URL 存为 host-only。
         let trimmed = domain.trim();
         if let Some(suffix) = trimmed.strip_prefix('.') {
             if !suffix.is_empty() {
@@ -124,6 +115,7 @@ impl SourceCookieJar {
         let cookie = builder.build();
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = store.clone();
+        remove_same_name_site_cookies(&mut next, request_url, name);
         next.insert_raw(&cookie, request_url)
             .map_err(|e| anyhow::anyhow!("写入 Cookie 失败: {e}"))?;
         self.persist(&next)?;
@@ -162,7 +154,11 @@ impl SourceCookieJar {
         let mut next = store.clone();
         if replace { remove_url_cookies(&mut next, url); }
         for pair in header.split(';').map(str::trim).filter(|pair| !pair.is_empty()) {
-            anyhow::ensure!(pair.split_once('=').is_some_and(|(name, _)| !name.trim().is_empty()), "Cookie 格式无效");
+            let Some((name, _)) = pair.split_once('=') else { anyhow::bail!("Cookie 格式无效"); };
+            anyhow::ensure!(!name.trim().is_empty(), "Cookie 格式无效");
+            if !replace {
+                remove_same_name_site_cookies(&mut next, url, name.trim());
+            }
             next.parse(&format!("{pair}; Path=/"), url)
                 .map_err(|_| anyhow::anyhow!("Cookie 格式无效"))?;
         }
@@ -191,11 +187,41 @@ fn remove_url_cookies(store: &mut CookieStore, url: &Url) {
     for (domain, path, name) in keys { store.remove(&domain, &path, &name); }
 }
 
+fn remove_same_name_site_cookies(store: &mut CookieStore, url: &Url, name: &str) {
+    let Some(host) = url.host_str() else { return; };
+    let site = crate::service::book_service::cookie_site_root(host);
+    let keys = store
+        .iter_any()
+        .filter(|cookie| cookie.name() == name)
+        .filter_map(|cookie| {
+            let cookie_host = match &cookie.domain {
+                cookie_store::CookieDomain::Suffix(host)
+                | cookie_store::CookieDomain::HostOnly(host) => host.as_str(),
+                _ => return None,
+            };
+            if !site.is_empty() && crate::service::book_service::cookie_site_root(cookie_host) != site {
+                return None;
+            }
+            Some((
+                cookie.domain.as_cow()?.into_owned(),
+                cookie.path.as_ref().to_string(),
+                cookie.name().to_string(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (domain, path, name) in keys { store.remove(&domain, &path, &name); }
+}
+
 impl ReqwestCookieStore for SourceCookieJar {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         for header in headers {
-            if let Ok(value) = header.to_str() { let _ = store.parse(value, url); }
+            if let Ok(value) = header.to_str() {
+                if let Some(name) = value.split('=').next().map(str::trim).filter(|name| !name.is_empty()) {
+                    remove_same_name_site_cookies(&mut store, url, name);
+                }
+                let _ = store.parse(value, url);
+            }
         }
         if let Err(err) = self.persist(&store) { tracing::warn!("保存书源会话失败: {err}"); }
     }
@@ -233,6 +259,42 @@ impl SourceSession {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    const TRUSTED_HOST_ROOTS_KEY: &'static str = "trustedHostRoots";
+
+    pub fn trusted_host_roots(&self) -> Vec<String> {
+        self.get(Self::TRUSTED_HOST_ROOTS_KEY)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn trust_host_root(&self, url: &str) {
+        let Ok(parsed) = Url::parse(url.trim()) else { return; };
+        let Some(host) = parsed.host_str() else { return; };
+        let root = crate::service::book_service::cookie_site_root(host);
+        if root.is_empty() { return; }
+        let mut roots = self.trusted_host_roots();
+        if roots.iter().any(|item| item.eq_ignore_ascii_case(&root)) {
+            return;
+        }
+        roots.push(root);
+        if let Ok(raw) = serde_json::to_string(&roots) {
+            let _ = self.put(Self::TRUSTED_HOST_ROOTS_KEY, Some(&raw));
+        }
+    }
+
+    pub fn is_host_trusted(&self, host: &str) -> bool {
+        let root = crate::service::book_service::cookie_site_root(host);
+        if root.is_empty() { return false; }
+        let source_root = Url::parse(self.source_url.trim()).ok()
+            .and_then(|url| url.host_str().map(crate::service::book_service::cookie_site_root));
+        if source_root.as_deref() == Some(root.as_str()) {
+            return true;
+        }
+        self.trusted_host_roots()
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&root))
     }
 
     pub fn put(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
@@ -308,12 +370,39 @@ impl SourceSession {
 pub struct SourceHttpContext {
     pub session: Arc<SourceSession>,
     pub client: reqwest::Client,
-    /// 与 `client` 共享同一个 cookie jar, 但**不跟随 3xx**。
-    /// legado 的 `java.get/head/post` 是 `followRedirects(false)` 语义,
-    /// 书源靠读 302 的 `Location` 做两步搜索。见 `http_client::build_source_client_no_redirect`。
-    pub client_no_redirect: reqwest::Client,
+    /// 与 `client` 共享 cookie jar 但不跟随 3xx，按需懒构建。
+    client_no_redirect: Arc<std::sync::OnceLock<reqwest::Client>>,
     pub proxy: Option<String>,
     pub timeout_secs: u64,
+}
+
+impl SourceHttpContext {
+    pub(crate) fn new(
+        session: Arc<SourceSession>,
+        client: reqwest::Client,
+        proxy: Option<String>,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            session,
+            client,
+            client_no_redirect: Arc::new(std::sync::OnceLock::new()),
+            proxy,
+            timeout_secs,
+        }
+    }
+
+    pub fn client_no_redirect(&self) -> anyhow::Result<reqwest::Client> {
+        if let Some(existing) = self.client_no_redirect.get() {
+            return Ok(existing.clone());
+        }
+        let built = crate::crawler::http_client::build_source_client_no_redirect(
+            self.timeout_secs,
+            self.proxy.as_deref(),
+            self.session.cookies.clone(),
+        )?;
+        Ok(self.client_no_redirect.get_or_init(|| built).clone())
+    }
 }
 
 pub(crate) fn write_private_state(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {

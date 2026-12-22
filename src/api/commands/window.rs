@@ -32,14 +32,15 @@ pub fn normalize_window_opacity(value: f64) -> f64 {
     value.clamp(WINDOW_OPACITY_MIN, 1.0)
 }
 
-/// 把不透明度真正写到窗口上（不记录状态）。
+/// 当前窗口上是否留着本进程写入的非 255 alpha。
+/// 100% 且未改过 alpha 时跳过分层窗口 API，避免透明 WebView2 窗口合成丢首帧。
+static LAYERED_ALPHA_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// 把不透明度写到窗口上（不记录状态）。
 ///
-/// 采用 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`：
-/// 这是 Win32 上对“整窗 alpha”支持最广、不依赖 DWM 合成开关的做法。
-///
-/// 注意**不要**在 100% 时移除 `WS_EX_LAYERED`：tao/WebView2 自己就会给顶层
-/// 窗口带上这个标志（实测 ex-style 已含 0x80000），贸然摘掉会破坏它们维护的
-/// 窗口状态。100% 时把 alpha 设回 255 即可，效果与不透明一致。
+/// 采用 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`。
+/// 100% 且此前没改过 alpha 时直接返回；从低不透明度恢复时把 alpha 写回 255，
+/// 不要移除 `WS_EX_LAYERED`（tao/WebView2 可能依赖它）。
 #[cfg(target_os = "windows")]
 fn apply_window_opacity(window: &tauri::WebviewWindow, opacity: f64) -> Result<(), String> {
     use windows::Win32::Foundation::COLORREF;
@@ -47,6 +48,11 @@ fn apply_window_opacity(window: &tauri::WebviewWindow, opacity: f64) -> Result<(
         GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
         WS_EX_LAYERED,
     };
+
+    let alpha = (opacity * 255.0).round() as u8;
+    if alpha == 255 && !LAYERED_ALPHA_DIRTY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     // SAFETY: hwnd 来自 Tauri 的存活窗口；GetWindowLongW/SetWindowLongW 只
@@ -57,11 +63,11 @@ fn apply_window_opacity(window: &tauri::WebviewWindow, opacity: f64) -> Result<(
         if ex_style & (WS_EX_LAYERED.0 as i32) == 0 {
             SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_LAYERED.0 as i32));
         }
-        let alpha = (opacity * 255.0).round() as u8;
         if SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_err() {
             return Err("设置窗口透明度失败".to_string());
         }
     }
+    LAYERED_ALPHA_DIRTY.store(alpha != 255, Ordering::SeqCst);
     Ok(())
 }
 
@@ -103,15 +109,176 @@ pub fn reapply_window_opacity(window: &tauri::WebviewWindow) {
     let _ = apply_window_opacity(window, opacity);
 }
 
+/// 强制整窗（含子窗口）同步重绘一次。
+/// 兜底：透明窗口显示瞬间 WebView2 可能只提交局部脏区，未画区域会透出桌面。
+#[cfg(target_os = "windows")]
+pub fn force_full_redraw(window: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Gdi::{
+        RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // SAFETY: hwnd 来自 Tauri 的存活窗口；区域参数传 None 表示整窗失效。
+    unsafe {
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn force_full_redraw(_window: &tauri::WebviewWindow) {}
+
+/// WebView2 内存使用目标级别。
+///
+/// `Low` 请求 Chromium 主动回收 V8 堆、离屏图片解码缓存并换出空闲页，不暂停脚本；
+/// 窗口回到前台可见时必须恢复 `Normal`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebviewMemoryLevel {
+    Normal,
+    Low,
+}
+
+/// 调整主窗口 WebView2 内存级别（非 Windows 为空操作）。
+pub fn apply_webview_memory_level(window: &tauri::WebviewWindow, level: WebviewMemoryLevel) {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+
+        let target = match level {
+            WebviewMemoryLevel::Normal => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            WebviewMemoryLevel::Low => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        };
+        let _ = window.with_webview(move |platform| {
+            let Ok(controller) = platform.controller().cast::<ICoreWebView2_19>() else {
+                return;
+            };
+            // SAFETY: controller 为当前主窗口活实例，且运行在主线程派发上下文中。
+            let _ = unsafe { controller.SetMemoryUsageTargetLevel(target) };
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, level);
+    }
+}
+
+/// 压缩 Rust 进程堆并归还非活跃物理工作集页（仅 Windows 生效）。
+pub fn trim_process_heap() {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessHeap() -> *mut core::ffi::c_void;
+            fn HeapCompact(heap: *mut core::ffi::c_void, flags: u32) -> usize;
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn SetProcessWorkingSetSizeEx(
+                process: *mut core::ffi::c_void,
+                minimum_working_set_size: usize,
+                maximum_working_set_size: usize,
+                flags: u32,
+            ) -> i32;
+        }
+        // SAFETY: 使用当前进程有效默认堆与伪句柄执行堆压缩与工作集整理。
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+/// 窗口隐藏后延迟切入低内存模式并回收后端缓存。
+pub fn schedule_hidden_low_memory(window: tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let app_handle = window.app_handle().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let hidden = !window.is_visible().unwrap_or(true)
+                || window.is_minimized().unwrap_or(false);
+            if hidden {
+                apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
+                if let Some(state) = app_handle.try_state::<crate::api::AppState>() {
+                    let state = state.inner().clone();
+                    tauri::async_runtime::spawn(async move {
+                        trim_backend_caches(&state).await;
+                        trim_process_heap();
+                    });
+                } else {
+                    trim_process_heap();
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// 裁剪全部后端内存缓存并收缩 SQLite 页缓存。
+pub async fn trim_backend_caches(state: &crate::api::AppState) {
+    state.book_service.trim_idle_caches().await;
+    state.local_epub_book_service.trim_caches().await;
+    state.local_txt_book_service.trim_caches().await;
+    crate::api::protocol::trim_in_memory_caches();
+    crate::api::commands::rss::trim_single_url_cache();
+    state.book_source_service.shrink_db_memory().await;
+}
+
+/// 主动回收应用内空闲缓存与 WebView2 瞬态内存。
+#[tauri::command]
+pub async fn trim_app_memory(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::api::AppState>,
+) -> Result<(), String> {
+    trim_backend_caches(&state).await;
+    trim_process_heap();
+
+    #[cfg(target_os = "windows")]
+    if let Some(window) = app.get_webview_window("main") {
+        // 短脉冲 Low → Normal 触发 Chromium 回收离屏缓存后恢复前台级别。
+        apply_webview_memory_level(&window, WebviewMemoryLevel::Low);
+        let restore_window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let visible = restore_window.is_visible().unwrap_or(false)
+                && !restore_window.is_minimized().unwrap_or(false);
+            if visible {
+                apply_webview_memory_level(&restore_window, WebviewMemoryLevel::Normal);
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+
+    Ok(())
+}
+
 /// 统一显示主窗口的入口。
 ///
 /// 老板键、托盘和单实例唤起都走这里，确保每次都重放整窗透明度并取消最小化；
 /// 只调用 `show()` 会让部分显示路径看起来正常、老板键恢复时却丢失透明度。
 pub fn show_main_window(window: &tauri::WebviewWindow) {
+    apply_webview_memory_level(window, WebviewMemoryLevel::Normal);
     reapply_window_opacity(window);
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
+    force_full_redraw(window);
     // show 之后再重放一次：WebView/分层窗口在首次显示时会重建合成层，
     // 只在 show 前设置，隐藏后恢复仍有概率退回不透明。
     let window_after_show = window.clone();
@@ -176,8 +343,12 @@ pub static CLOSE_REQUEST_HANDLED: AtomicBool = AtomicBool::new(false);
 
 /// 前端回执: 这一轮关闭请求已经处理完(窗口已隐藏或已销毁)。
 #[tauri::command]
-pub fn acknowledge_close_request() {
+pub fn acknowledge_close_request(app: tauri::AppHandle) {
     CLOSE_REQUEST_HANDLED.store(true, Ordering::SeqCst);
+    // 关闭到托盘时前端会先 `hide()` 再回执；延迟检查若窗口仍隐藏，则切入低内存模式。
+    if let Some(window) = app.get_webview_window("main") {
+        schedule_hidden_low_memory(window);
+    }
 }
 
 /// 窗口模式状态, 供前端决定是否使用紧凑布局。
@@ -344,6 +515,7 @@ pub fn configure_boss_key(
             if let Some(window) = app.get_webview_window("main") {
                 if window.is_visible().unwrap_or(false) {
                     let _ = window.hide();
+                    schedule_hidden_low_memory(window);
                     return;
                 }
                 // 全局快捷键回调可能不在 Tauri 主线程上，Windows 的 show /

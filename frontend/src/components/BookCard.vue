@@ -1,11 +1,38 @@
 <template>
   <div
     class="book-card"
-    :class="{ 'edit-mode': editMode, 'selected': selected, 'dragging': dragging }"
+    :class="{
+      'edit-mode': editMode,
+      'selected': selected,
+      'dragging': dragging,
+      'no-cover': !showCover,
+      'has-delete': !showCover && showDeleteAction && !editMode,
+    }"
     @click="handleCardClick"
   >
+    <!-- 紧凑文字卡片：封面位整个不渲染，删除/选择控件改挂在卡片本体上 -->
+    <template v-if="!showCover">
+      <button
+        v-if="showDeleteAction && !editMode"
+        class="card-delete-btn"
+        title="删除最近阅读"
+        @click.stop="$emit('delete', book)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+      <div v-if="editMode" class="selection-overlay">
+        <div class="checkbox" :class="{ checked: selected }">
+          <svg v-if="selected" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+        </div>
+      </div>
+    </template>
+
     <!-- Cover -->
-    <div class="card-cover" @click.stop="handleCoverClick">
+    <div v-if="showCover" class="card-cover" @click.stop="handleCoverClick">
       <button
         v-if="showDeleteAction && !editMode"
         class="card-delete-btn"
@@ -23,11 +50,6 @@
         :origin="asBook.origin"
         variant="card"
       />
-
-      <!-- Unread badge -->
-      <div v-if="unreadCount > 0 && !editMode" class="unread-badge">
-        {{ unreadCount > 99 ? '99+' : unreadCount }}
-      </div>
 
       <!-- Selection overlay -->
       <div v-if="editMode" class="selection-overlay">
@@ -68,6 +90,9 @@
       </div>
 
       <div class="card-footer">
+        <span v-if="unreadCount > 0 && !editMode" class="unread-chip">
+          未读 <strong class="unread-chip-count">{{ unreadCount }}</strong>
+        </span>
         <div v-if="!isSearch && serverCachedCount > 0" class="book-cache-row">
           <span v-if="serverCachedCount > 0" class="cache-chip">本地 {{ serverCachedCount }} 章</span>
         </div>
@@ -92,8 +117,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import BookCover from './BookCover.vue'
+import { useAppStore } from '../stores/app'
 import { isLocalBook } from '../utils/localBook'
 import type { Book, SearchBook } from '../types'
+
+const appStore = useAppStore()
 
 const props = defineProps<{
   book: Book | SearchBook
@@ -131,6 +159,9 @@ function handleCoverClick() {
 
 const asBook = computed(() => props.book as Book)
 const asSearchBook = computed(() => props.book as SearchBook)
+
+/** 关闭「显示书籍封面」时不渲染封面位，卡片退化为单列紧凑文字布局。 */
+const showCover = computed(() => appStore.showBookCovers)
 
 /** 传给 BookCover 的原始封面地址；自定义封面优先于书源自带封面。
  *  reader 协议转换与加载失败兜底都由 BookCover 统一处理。 */
@@ -240,22 +271,80 @@ const sourceCount = computed(() => {
   pointer-events: none;
 }
 
-.unread-badge {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-dark));
-  color: white;
-  font-size: 10px;
-  font-weight: 800;
-  padding: 2px 7px;
-  border-radius: var(--radius-full);
-  min-width: 18px;
-  text-align: center;
-  line-height: 15px;
-  box-shadow: 0 6px 14px rgba(var(--color-primary-rgb), 0.24);
-  z-index: 1;
+/* ── 紧凑文字卡片（关闭「显示书籍封面」）── */
+.book-card.no-cover {
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+  padding: 12px 14px;
 }
+
+.book-card.no-cover .card-info {
+  gap: 6px;
+  padding: 0;
+}
+
+.book-card.no-cover .book-name {
+  font-size: 15px;
+}
+
+.book-card.no-cover .book-meta {
+  min-height: 16px;
+  margin-top: 3px;
+}
+
+.book-card.no-cover .chapter-lines {
+  min-height: 0;
+  gap: 2px;
+}
+
+.book-card.no-cover .card-footer {
+  min-height: 23px;
+  gap: 8px;
+}
+
+.book-card.no-cover .unread-chip,
+.book-card.no-cover .cache-chip {
+  min-height: 22px;
+}
+
+/* 封面不再遮挡右上角：删除按钮与选择框改在卡片本体上，标题给它们让位 */
+.book-card.no-cover .card-delete-btn {
+  top: 10px;
+  right: 10px;
+  left: auto;
+}
+
+.book-card.no-cover.has-delete .title-block {
+  padding-right: 30px;
+}
+
+.book-card.no-cover .selection-overlay {
+  z-index: 2;
+}
+
+.book-card.no-cover.edit-mode .title-block {
+  padding-right: 28px;
+}
+
+.unread-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--color-bg-hover);
+  color: var(--color-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.unread-chip-count {
+  color: var(--color-text);
+  font-weight: 600;}
 
 .card-delete-btn {
   position: absolute;

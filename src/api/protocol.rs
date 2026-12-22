@@ -691,20 +691,115 @@ fn json_response_panel(
 }
 
 // ─────────────────────────── cover / epub / files ───────────────────────────
-/// In-process LRU so re-rendered covers do not refetch. WebView2 does not
-/// cache custom-scheme responses.
-const COVER_CACHE_CAP: usize = 200;
+/// 进程内封面热缓存（磁盘已有持久化缓存，这里只保留近期渲染热点）。
+const COVER_CACHE_CAP: usize = 48;
+const COVER_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const COVER_CACHE_MAX_ENTRY_BYTES: usize = 384 * 1024;
+const COVER_CACHE_TRIM_BYTES: usize = 1024 * 1024;
 
-fn cover_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, String)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, String)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct CoverMemoryCache {
+    entries: HashMap<String, (Vec<u8>, String)>,
+    order: std::collections::VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl CoverMemoryCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<(Vec<u8>, String)> {
+        let value = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>, content_type: String) {
+        if bytes.len() > COVER_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let added = bytes.len() + content_type.len() + key.len();
+        if let Some((old_bytes, old_ct)) = self.entries.insert(key.clone(), (bytes, content_type)) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes.len() + old_ct.len() + key.len());
+            self.touch(&key);
+        } else {
+            self.order.push_back(key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.evict_to(COVER_CACHE_CAP, COVER_CACHE_MAX_BYTES);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some((old_bytes, old_ct)) = self.entries.remove(key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes.len() + old_ct.len() + key.len());
+            if let Some(pos) = self.order.iter().position(|item| item == key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn trim(&mut self, max_bytes: usize) {
+        self.evict_to(COVER_CACHE_CAP, max_bytes);
+        self.entries.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|item| item == key) {
+            if let Some(item) = self.order.remove(pos) {
+                self.order.push_back(item);
+            }
+        }
+    }
+
+    fn evict_to(&mut self, max_entries: usize, max_bytes: usize) {
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((old_bytes, old_ct)) = self.entries.remove(&oldest) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_bytes.len() + old_ct.len() + oldest.len());
+            }
+        }
+    }
+}
+
+fn cover_cache() -> &'static std::sync::Mutex<CoverMemoryCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CoverMemoryCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(CoverMemoryCache::new()))
+}
+
+/// 主动裁剪进程内封面热缓存，并回收已过期书源反查与冷却条目。
+pub(crate) fn trim_in_memory_caches() {
+    if let Ok(mut cache) = cover_cache().lock() {
+        cache.trim(COVER_CACHE_TRIM_BYTES);
+    }
+    if let Ok(mut sources) = cover_source_cache().lock() {
+        let now = std::time::Instant::now();
+        sources.retain(|_, (_, inserted)| now.duration_since(*inserted) < COVER_SOURCE_CACHE_TTL);
+        sources.shrink_to_fit();
+    }
+    if let Ok(mut cooldown) = cover_refresh_cooldown().lock() {
+        let now = std::time::Instant::now();
+        cooldown.retain(|_, recorded| now.duration_since(*recorded) < COVER_REFRESH_COOLDOWN);
+        cooldown.shrink_to_fit();
+    }
 }
 
 /// Drop released URLs from the in-process cover cache. Disk cleanup alone is not
 /// enough: the current process would otherwise keep serving the deleted bytes
-/// until the 200-entry cap clears the whole map.
+/// until eviction drops the entry.
 pub(crate) fn remove_cover_cache_urls(urls: &[String]) {
     if let Ok(mut cache) = cover_cache().lock() {
         for url in urls {
@@ -1044,7 +1139,7 @@ pub async fn cover_route(state: &AppState, query: &str) -> tauri::http::Response
     if let Some((bytes, content_type)) = cover_cache()
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&cache_key).cloned())
+        .and_then(|mut cache| cache.get(&cache_key))
     {
         return bytes_response(bytes, &content_type, Some("86400"));
     }
@@ -1067,10 +1162,7 @@ pub async fn cover_route(state: &AppState, query: &str) -> tauri::http::Response
     {
         Ok((bytes, content_type)) => {
             if let Ok(mut cache) = cover_cache().lock() {
-                if cache.len() >= COVER_CACHE_CAP {
-                    cache.clear();
-                }
-                cache.insert(cache_key, (bytes.clone(), content_type.clone()));
+                cache.insert(cache_key, bytes.clone(), content_type.clone());
             }
             bytes_response(bytes, &content_type, Some("86400"))
         }
@@ -1092,10 +1184,7 @@ pub async fn cover_route(state: &AppState, query: &str) -> tauri::http::Response
                     .replace_shelf_cover_url("default", &book_url, url, &new_url)
                     .await;
                 if let Ok(mut cache) = cover_cache().lock() {
-                    if cache.len() >= COVER_CACHE_CAP {
-                        cache.clear();
-                    }
-                    cache.insert(cache_key.clone(), (bytes.clone(), content_type.clone()));
+                    cache.insert(cache_key.clone(), bytes.clone(), content_type.clone());
                 }
                 return bytes_response(bytes, &content_type, Some("86400"));
             }
@@ -1224,12 +1313,6 @@ pub async fn chapter_image_route(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    if !content_type.to_ascii_lowercase().starts_with("image/") {
-        return http::Response::builder()
-            .status(415)
-            .body(Vec::new())
-            .unwrap_or_default();
-    }
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {
@@ -1239,7 +1322,27 @@ pub async fn chapter_image_route(
                 .unwrap_or_default()
         }
     };
+    let content_type = chapter_image_content_type(&content_type, &bytes);
     bytes_response(bytes, &content_type, Some("86400"))
+}
+
+fn chapter_image_content_type(content_type: &str, bytes: &[u8]) -> String {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return content_type.to_string();
+    }
+    crate::service::book_service::sniff_image_content_type(bytes).unwrap_or_else(|| {
+        if content_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            content_type.to_string()
+        }
+    })
 }
 
 fn chapter_image_headers(
@@ -1271,10 +1374,15 @@ fn chapter_image_hosts() -> &'static Mutex<HashMap<String, std::collections::Has
     HOSTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const CHAPTER_IMAGE_HOSTS_CAP: usize = 64;
+
 /// 登记正文里出现过的图片域名，作为图片代理的白名单。
 pub fn remember_chapter_image_hosts(source_url: &str, html: &str) {
-    let image_tag = Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#)
-        .expect("image tag pattern");
+    static IMAGE_TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let image_tag = IMAGE_TAG_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#)
+            .expect("image tag pattern")
+    });
     let base = url::Url::parse(source_url).ok();
     let hosts: std::collections::HashSet<String> = image_tag
         .captures_iter(html)
@@ -1295,6 +1403,11 @@ pub fn remember_chapter_image_hosts(source_url: &str, html: &str) {
         return;
     }
     if let Ok(mut registry) = chapter_image_hosts().lock() {
+        if !registry.contains_key(source_url) && registry.len() >= CHAPTER_IMAGE_HOSTS_CAP {
+            if let Some(evicted) = registry.keys().next().cloned() {
+                registry.remove(&evicted);
+            }
+        }
         registry
             .entry(source_url.to_string())
             .or_default()
@@ -2627,7 +2740,7 @@ window.addEventListener("message", function (event) {{
 /// 「不引入运行时下载依赖」的前提冲突)。表外的多标签后缀会被当成普通域名,
 /// 例如 `www.abc.co.nz` 与 `evil.co.nz` 都会被折叠成 `co.nz` 而**误判为同站** ——
 /// 因此调用方不得把「同站」当作安全边界, 见 `set_panel_cookie` 的说明。
-fn registrable_domain_from_host(host: &str) -> String {
+pub(crate) fn registrable_domain_from_host(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let parts: Vec<&str> = host.split('.').filter(|part| !part.is_empty()).collect();
     if parts.len() < 2 {
@@ -3030,6 +3143,31 @@ mod tests {
             .headers()
             .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+    }
+
+    #[test]
+    fn cover_memory_cache_enforces_byte_and_entry_limits() {
+        let mut cache = CoverMemoryCache::new();
+        // 超过单图上限的大图不进内存热缓存（仍走磁盘缓存）
+        cache.insert(
+            "huge".to_string(),
+            vec![0u8; COVER_CACHE_MAX_ENTRY_BYTES + 1],
+            "image/jpeg".to_string(),
+        );
+        assert!(cache.get("huge").is_none());
+
+        // 连续写入大量中等体积封面，总字节数必须封顶且按 LRU 淘汰最旧项
+        let chunk = vec![1u8; 256 * 1024];
+        for idx in 0..30 {
+            cache.insert(format!("cover-{idx}"), chunk.clone(), "image/jpeg".to_string());
+        }
+        assert!(cache.total_bytes <= COVER_CACHE_MAX_BYTES);
+        assert!(cache.entries.len() <= COVER_CACHE_CAP);
+        assert!(cache.get("cover-0").is_none());
+        assert!(cache.get("cover-29").is_some());
+
+        cache.trim(COVER_CACHE_TRIM_BYTES);
+        assert!(cache.total_bytes <= COVER_CACHE_TRIM_BYTES);
     }
 
 
@@ -3610,6 +3748,31 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn chapter_image_content_type_falls_back_to_magic_bytes() {
+        let jpeg = [0xff_u8, 0xd8, 0xff, 0xe0];
+        assert_eq!(
+            chapter_image_content_type("application/octet-stream", &jpeg),
+            "image/jpeg"
+        );
+        assert_eq!(
+            chapter_image_content_type("", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            chapter_image_content_type("image/svg+xml; charset=utf-8", b"<svg />"),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(
+            chapter_image_content_type("application/octet-stream", b"<html></html>"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            chapter_image_content_type("text/plain", b"<html></html>"),
+            "text/plain"
+        );
     }
 
     /// 只有 `x-expires` 真的过期才触发换地址。

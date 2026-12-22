@@ -175,6 +175,14 @@
         <div class="error-state" v-else-if="store.error">
           {{ store.error }}
         </div>
+
+        <!-- 分类加载成功但没有内容时的占位 -->
+        <div
+          class="empty-state"
+          v-else-if="store.books.length === 0 && !store.categoriesLoading && !store.categoriesError"
+        >
+          {{ emptyContentText }}
+        </div>
       </main>
     </div>
 
@@ -216,6 +224,7 @@ import SourceLoginDialog from '../components/source-manager/SourceLoginDialog.vu
 import SourceSearchSelect from '../components/SourceSearchSelect.vue'
 import { showContextMenu } from '../composables/useContextMenu'
 import { useSourceImport } from '../composables/useSourceImport'
+import { openExternalWindow } from '../api/sourceClick'
 import type { Book, SearchBook } from '../types'
 import { exploreKindLabel, exploreKindType, type ExploreKind } from '../api/explore'
 import { shelfMatchKey } from '../utils/searchRank'
@@ -258,6 +267,11 @@ const emptyCategoryHint = computed(() => {
   if (store.categoriesError) return store.categoriesError
   return '该源暂无可用分类'
 })
+
+/** 空列表时的占位文案。 */
+const emptyContentText = computed(() =>
+  store.activeCategoryUrl ? '该分类内容为空' : '暂无内容',
+)
 
 // 已在书架的书集合, 用于发现页卡片显示「已加入」并禁用重复加入。
 // 少了这两个集合, 「加入书架」在本页永不 disabled, 点到已在书架的书会走
@@ -351,7 +365,8 @@ function handleUserScroll() {
 }
 
 function handleCategoryClick(category: ExploreKind) {
-  void store.setCategory(category.url ?? '')
+  // 空列表时允许再次点击当前分类触发请求。
+  void store.setCategory(category.url ?? '', true)
 }
 
 function onSelect(ctrl: ExploreKind, event: Event) {
@@ -393,6 +408,13 @@ function handleIntents() {
   }
 }
 
+watch(
+  () => store.pendingMessages.length,
+  (length) => {
+    if (length > 0) handleIntents()
+  },
+)
+
 function onBrowserToast(message: string) {
   appStore.showToast(message)
 }
@@ -409,6 +431,22 @@ watch(
       void store.setSource(store.activeSourceUrl)
     }
   },
+)
+
+/** 独立窗口请求交给原生 WebView，面板请求继续由 SourceBrowserPanel 渲染。 */
+watch(
+  () => store.pendingBrowser,
+  (request) => {
+    if (!request?.externalWindow) return
+    store.closePendingBrowser()
+    void openExternalWindow(
+      request.url,
+      request.title || undefined,
+      request.bookSourceUrl || undefined,
+      request.awaitPanelId || undefined,
+    )
+  },
+  { immediate: true },
 )
 
 /**
@@ -459,14 +497,14 @@ async function handleAddToShelf(book: Book | SearchBook) {
     return
   }
   try {
-    await saveBook({
+    const saved = await saveBook({
       name: book.name,
       author: book.author,
       bookUrl: book.bookUrl,
       origin: book.origin,
       coverUrl: book.coverUrl,
     })
-    await shelfStore.fetchBooks()
+    shelfStore.applySavedBook(saved)
     appStore.showToast(`"${book.name}" 已加入书架`, 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message, 'error')
@@ -832,7 +870,8 @@ function handleBookInfo(book: Book | SearchBook) {
 /* ── 状态提示 ── */
 .loading-state,
 .end-state,
-.error-state {
+.error-state,
+.empty-state {
   text-align: center;
   padding: var(--space-5) 0;
   color: var(--color-text-tertiary);
