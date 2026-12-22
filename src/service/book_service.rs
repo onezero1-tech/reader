@@ -6743,8 +6743,17 @@ impl BookService {
     // Chapter list cache methods
     fn chapter_list_cache_path(&self, user_ns: &str, toc_url: &str) -> PathBuf {
         let name = md5_hex(toc_url);
-        // v3：目录去重与 formatJs 语义修正，旧缓存作废重拉。
-        let revision = "v3";
+        // 聚合目录把章节负载与评论脚本内嵌在 data URL 里。旧版 java.put/get 与
+        // getCookie 实现可能缓存不完整 URL，因此该协议的目录只重建一次（v3）；
+        // 普通目录继续沿用 v2 缓存，保证离线回退可用（内容文件不受影响）。
+        let (url, options) = split_url_options(toc_url);
+        let aggregate_catalog = url.starts_with("data:")
+            && options
+                .and_then(|options| serde_json::from_str::<serde_json::Value>(options).ok())
+                .is_some_and(|options| {
+                    options.get("type").and_then(|value| value.as_str()) == Some("gycatalog")
+                });
+        let revision = if aggregate_catalog { "v3" } else { "v2" };
         self.storage_dir
             .join("data")
             .join(user_ns)
